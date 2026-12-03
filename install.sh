@@ -9,7 +9,7 @@
 
 set -e
 
-REPO="archipelag-io/node-agent"
+REPO="archipelag-io/island"
 INSTALL_DIR="${ISLAND_DIR:-$HOME/.island}"
 BIN_DIR="$INSTALL_DIR/bin"
 CONFIG_DIR="$INSTALL_DIR"
@@ -66,10 +66,62 @@ get_latest_version() {
     fi
 }
 
+# Compare a download with the release's published SHA-256 checksum
+verify_checksum() {
+    FILE="$1"
+    NAME="$2"
+    if command -v sha256sum >/dev/null 2>&1; then
+        ACTUAL=$(sha256sum "$FILE" | awk '{print $1}')
+    elif command -v shasum >/dev/null 2>&1; then
+        ACTUAL=$(shasum -a 256 "$FILE" | awk '{print $1}')
+    else
+        rm -f "$FILE"
+        error "sha256sum or shasum is needed to verify the download."
+    fi
+
+    if [ -z "$CHECKSUMS" ]; then
+        CHECKSUMS=$(curl -fsSL "$DOWNLOAD_BASE/checksums-${VERSION}.sha256") || CHECKSUMS=""
+    fi
+    EXPECTED=$(printf '%s\n' "$CHECKSUMS" | awk -v n="$NAME" '$2 == n {print $1}')
+
+    if [ -z "$EXPECTED" ]; then
+        rm -f "$FILE"
+        error "No published checksum found for $NAME. Nothing was installed."
+    fi
+    if [ "$ACTUAL" != "$EXPECTED" ]; then
+        rm -f "$FILE"
+        error "Checksum mismatch for $NAME. Nothing was installed."
+    fi
+    info "Checksum verified for $NAME"
+}
+
+# Best guess of the placement region from the system time zone. Prints nothing
+# when unsure; the operator can set host.region later.
+guess_region() {
+    ZONE="${TZ:-}"
+    if [ -z "$ZONE" ] && [ -L /etc/localtime ]; then
+        ZONE=$(readlink /etc/localtime | sed 's#.*zoneinfo/##')
+    fi
+    if [ -z "$ZONE" ] && [ -f /etc/timezone ]; then
+        ZONE=$(cat /etc/timezone)
+    fi
+    case "$ZONE" in
+        Europe/Stockholm|Europe/Oslo|Europe/Copenhagen|Europe/Helsinki|Europe/Tallinn|Europe/Riga|Europe/Vilnius) echo "eu-north" ;;
+        Europe/London|Europe/Dublin|Europe/Paris|Europe/Lisbon|Europe/Madrid|Europe/Brussels) echo "eu-west" ;;
+        Europe/Zurich|Europe/Berlin|Europe/Vienna|Europe/Amsterdam|Europe/Prague|Europe/Warsaw|Europe/Rome|Europe/Budapest|Europe/Luxembourg|Europe/Vaduz) echo "eu-central" ;;
+        America/New_York|America/Toronto|America/Detroit) echo "us-east" ;;
+        America/Chicago|America/Winnipeg) echo "us-central" ;;
+        America/Los_Angeles|America/Vancouver) echo "us-west" ;;
+        Asia/Tokyo|Asia/Seoul) echo "ap-northeast" ;;
+        Asia/Singapore|Asia/Kuala_Lumpur|Australia/Sydney|Australia/Melbourne) echo "ap-southeast" ;;
+    esac
+}
+
 # Download and install the binary
 download_binary() {
     ASSET_NAME="${BINARY_NAME}-${VERSION}-${PLATFORM}"
-    URL="https://github.com/${REPO}/releases/download/v${VERSION}/${ASSET_NAME}"
+    DOWNLOAD_BASE="https://github.com/${REPO}/releases/download/v${VERSION}"
+    URL="$DOWNLOAD_BASE/${ASSET_NAME}"
 
     info "Downloading ${BINARY_NAME} v${VERSION} for ${PLATFORM}..."
 
@@ -81,6 +133,7 @@ download_binary() {
         error "Download failed (HTTP $HTTP_CODE). Check that v${VERSION} has a release for ${PLATFORM}."
     fi
 
+    verify_checksum "$BIN_DIR/$BINARY_NAME" "$ASSET_NAME"
     chmod +x "$BIN_DIR/$BINARY_NAME"
     info "Installed to $BIN_DIR/$BINARY_NAME"
 }
@@ -196,6 +249,7 @@ setup_docker_linux() {
 
     info "Downloading crun for ${CRUN_PLATFORM}..."
     if curl -fsSL -o "$CRUN_PATH" "$CRUN_URL"; then
+        verify_checksum "$CRUN_PATH" "crun-${CRUN_PLATFORM}"
         chmod +x "$CRUN_PATH"
         info "crun installed to $CRUN_PATH"
         DOCKER_AVAILABLE=true
@@ -215,19 +269,28 @@ create_config() {
         return
     fi
 
+    REGION=$(guess_region)
+    if [ -n "$REGION" ]; then
+        REGION_LINE="region = \"$REGION\""
+        info "Region from your time zone: $REGION (change it in the config if wrong)"
+    else
+        REGION_LINE="# region = \"eu-central\"   # not detected; see the setup guide for region names"
+    fi
+
     HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "my-host")
 
     info "Creating default config at $CONFIG_FILE"
     cat > "$CONFIG_FILE" << EOF
 # Archipelag.io Island Configuration
-# Docs: https://github.com/${REPO}
+# Docs: https://docs.archipelag.io/getting-started/for-hosts/
 
 [host]
 name = "${HOSTNAME}"
-region = "auto"
+${REGION_LINE}
 
 [coordinator]
 nats_url = "tls://island:f925ab35cc3c46e51af6bb9fb900ed47e16c940e4e196bc4@sail.archipelag.io:4222"
+api_url = "https://app.archipelag.io"
 
 [workload]
 llm_chat_image = "ghcr.io/archipelag-io/llm-chat:latest"
@@ -243,6 +306,13 @@ network_disabled = true
 enable_preload = false
 max_cached_images = 10
 
+[model_cache]
+max_cache_gb = 20
+
+# Downloads starter models that fit this machine (several GB). Set to false to skip.
+[preload]
+enabled = true
+
 [signing]
 enabled = true
 require_signature = false
@@ -251,6 +321,8 @@ require_signature = false
 enabled = true
 require_digest = false
 EOF
+    # The config holds a credential
+    chmod 600 "$CONFIG_FILE"
 }
 
 # Add to PATH
@@ -297,7 +369,7 @@ print_success() {
     if [ "$DOCKER_AVAILABLE" = "true" ]; then
         printf "  Docker:  ready\n"
     else
-        printf "  Docker:  not available (WASM-only mode)\n"
+        printf "  Docker:  not available (Cargos that need containers are skipped)\n"
     fi
 
     printf "\n"
@@ -315,7 +387,13 @@ print_success() {
     esac
 
     printf "\n"
-    printf "  Docs: https://github.com/%s\n" "$REPO"
+    printf "${BOLD}Then:${RESET}\n"
+    printf "\n"
+    printf "  1. The Island prints a pairing code (valid for 10 minutes).\n"
+    printf "     Enter it at https://app.archipelag.io/pair\n"
+    printf "  2. The team approves new Islands by hand. Jobs arrive after that.\n"
+    printf "\n"
+    printf "  Guide: https://docs.archipelag.io/getting-started/for-hosts/\n"
     printf "\n"
 }
 
