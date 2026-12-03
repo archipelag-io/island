@@ -65,11 +65,11 @@ mod wasm;
 
 use anyhow::Result;
 use clap::Parser;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
-#[command(name = "island")]
+#[command(name = "island", version)]
 #[command(about = "Island software for the Archipelag.io distributed compute network")]
 struct Args {
     /// Path to configuration file
@@ -173,14 +173,14 @@ async fn main() -> Result<()> {
         return run_wasm_test(&wasm_path, &args.wasm_input).await;
     }
 
-    // Connect to Docker (optional — Island can run in WASM-only mode)
+    // Connect to Docker (optional — only container Cargos need it)
     let docker = match docker::connect().await {
         Ok(d) => {
             info!("Connected to Docker daemon");
             Some(d)
         }
         Err(e) => {
-            warn!("Docker not available: {}. Running in WASM-only mode.", e);
+            info!("Docker not available ({}). Cargos that need containers are skipped; models and WASM still run.", e);
             None
         }
     };

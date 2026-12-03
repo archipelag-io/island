@@ -635,7 +635,7 @@ impl Agent {
                 gpu_vram_mb,
                 cpu_cores: num_cpus::get() as u32,
                 ram_mb,
-                region: self.config.host.region.clone(),
+                region: effective_region(self.config.host.region.as_deref()),
             },
             &self.config.host.capability_overrides,
         );
@@ -689,8 +689,9 @@ impl Agent {
                         info!("       ISLAND PAIRING CODE: {}", code);
                         info!("========================================");
                         if let Some(url) = response.pair_url {
-                            info!("Visit {} to pair this Island", url);
+                            info!("Sign in and enter the code at {}", url);
                         }
+                        info!("After pairing, the team approves the Island. It receives Jobs once approved.");
                         if let Some(expires) = response.expires_in_seconds {
                             info!("Code expires in {} minutes", expires / 60);
                         }
@@ -712,7 +713,10 @@ impl Agent {
             Err(e) => {
                 // Don't fail startup if pairing request fails
                 // This can happen if coordinator doesn't support pairing yet
-                debug!("Could not request pairing code: {}", e);
+                warn!(
+                    "Could not get a pairing code: {:#}. Restart the Island to try again.",
+                    e
+                );
             }
         }
     }
@@ -779,7 +783,8 @@ impl Agent {
 /// Execute a single job (routes to container or WASM executor)
 #[allow(clippy::too_many_arguments)]
 #[instrument(
-    skip(docker, nats, config, state, cache, signature_verifier, registry_allowlist, _shutdown, cancel_rx),
+    // `job` holds the Consumer's prompt and must never reach the log
+    skip(docker, nats, config, state, cache, signature_verifier, registry_allowlist, job, _shutdown, cancel_rx),
     fields(
         job_id = %job.job_id,
         workload_id = ?job.workload_id,
@@ -1417,6 +1422,19 @@ pub(crate) fn parse_nvidia_smi_output(stdout: &str) -> (Option<String>, Option<u
     }
 }
 
+/// The region to report. "auto" is what installers wrote before v0.6.1; nothing
+/// resolves it, so it is treated as no region instead of a region of that name.
+fn effective_region(configured: Option<&str>) -> Option<String> {
+    match configured.map(str::trim) {
+        None | Some("") => None,
+        Some(r) if r.eq_ignore_ascii_case("auto") => {
+            warn!("host.region is \"auto\", which is not a region. Set one such as \"eu-central\" in config.toml to be preferred for nearby Jobs.");
+            None
+        }
+        Some(r) => Some(r.to_string()),
+    }
+}
+
 /// Apply config-declared capability overrides on top of detected hardware.
 ///
 /// Advertised capabilities are self-reported and unverified either way, so
@@ -1519,6 +1537,17 @@ mod tests {
     use super::*;
 
     // --- parse_nvidia_smi_output tests ---
+
+    #[test]
+    fn test_effective_region_drops_auto() {
+        assert_eq!(effective_region(Some("auto")), None);
+        assert_eq!(effective_region(Some(" ")), None);
+        assert_eq!(effective_region(None), None);
+        assert_eq!(
+            effective_region(Some("eu-central")).as_deref(),
+            Some("eu-central")
+        );
+    }
 
     #[test]
     fn parse_nvidia_smi_normal_output() {

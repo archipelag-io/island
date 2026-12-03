@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// NATS subject patterns
 pub mod subjects {
@@ -414,23 +414,44 @@ pub struct NatsAgent {
 impl NatsAgent {
     /// Connect to NATS server
     pub async fn connect(nats_url: &str, host_id: String) -> Result<Self> {
-        let mut options = ConnectOptions::new()
-            .name(format!("island-{}", &host_id[..8]))
-            .retry_on_initial_connect()
-            .connection_timeout(Duration::from_secs(10))
-            .ping_interval(Duration::from_secs(10))
-            .max_reconnects(None); // Reconnect forever
-
         // Parse credentials from URL (e.g., tls://user:pass@host:port)
         let (connect_url, credentials) = parse_nats_url(nats_url);
-        if let Some((user, pass)) = credentials {
-            options = options.user_and_password(user, pass);
-        }
 
-        let client = options
-            .connect(&connect_url)
-            .await
-            .context("Failed to connect to NATS")?;
+        // Connect for real before going on. With `retry_on_initial_connect` the
+        // client reports success immediately and registration and pairing are
+        // then lost without a message the operator can act on.
+        let mut delay = Duration::from_secs(1);
+        let mut last_error = String::new();
+        let client = loop {
+            let mut options = ConnectOptions::new()
+                .name(format!("island-{}", &host_id[..8]))
+                .connection_timeout(Duration::from_secs(10))
+                .ping_interval(Duration::from_secs(10))
+                .max_reconnects(None); // Reconnect forever
+            if let Some((user, pass)) = credentials.clone() {
+                options = options.user_and_password(user, pass);
+            }
+
+            match options.connect(&connect_url).await {
+                Ok(client) => break client,
+                Err(e) => {
+                    let message = error_chain(&e);
+                    // Say it once per cause. Digits are ignored because some
+                    // messages carry the current time.
+                    let cause: String = message.chars().filter(|c| !c.is_ascii_digit()).collect();
+                    if cause != last_error {
+                        error!("Cannot connect to {}: {}", connect_url, message);
+                        if let Some(hint) = connect_hint(&message) {
+                            error!("{}", hint);
+                        }
+                        info!("Retrying until the connection works. Press Ctrl+C to stop.");
+                        last_error = cause;
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(MAX_CONNECT_DELAY);
+                }
+            }
+        };
 
         // Log URL without credentials
         info!("Connected to NATS at {}", connect_url);
@@ -1006,6 +1027,41 @@ pub fn parse_nats_url(nats_url: &str) -> (String, Option<(String, String)>) {
     }
 }
 
+/// Longest pause between attempts to reach NATS at startup
+const MAX_CONNECT_DELAY: Duration = Duration::from_secs(30);
+
+/// An error and everything that caused it, in one line
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !parts.iter().any(|part| part.contains(&text)) {
+            parts.push(text);
+        }
+        source = cause.source();
+    }
+    parts.join(": ")
+}
+
+/// What the operator can do about a failed connection
+fn connect_hint(message: &str) -> Option<&'static str> {
+    let message = message.to_lowercase();
+    if message.contains("expired") {
+        Some("The server's TLS certificate has expired. If this machine's clock is right, the problem is on the network's side: https://archipelag.io/status/")
+    } else if message.contains("certificate") || message.contains("tls") {
+        Some("The TLS connection could not be verified. Check this machine's clock and any proxy that inspects traffic.")
+    } else if message.contains("authorization") || message.contains("authentication") {
+        Some("The credentials in coordinator.nats_url were refused. Run the installer again in a new directory to get a current config.")
+    } else if message.contains("dns") || message.contains("lookup") {
+        Some("The server name could not be resolved. Check the internet connection and DNS.")
+    } else if message.contains("refused") || message.contains("timed out") {
+        Some("Port 4222 may be blocked. The Island needs outbound access to it.")
+    } else {
+        None
+    }
+}
+
 /// Get current timestamp in milliseconds
 fn chrono_timestamp() -> i64 {
     std::time::SystemTime::now()
@@ -1549,6 +1605,31 @@ mod tests {
         assert_eq!(rec.msg_type, None);
         assert_eq!(rec.model_url, None);
         assert_eq!(rec.estimated_earnings_per_job, None);
+    }
+
+    #[test]
+    fn test_error_chain_joins_causes_once() {
+        let inner = std::io::Error::other("certificate expired");
+        let outer = anyhow::Error::new(inner).context("TLS failed");
+        let text = error_chain(outer.as_ref());
+        assert_eq!(text, "TLS failed: certificate expired");
+    }
+
+    #[test]
+    fn test_connect_hint_names_the_problem() {
+        assert!(connect_hint("invalid peer certificate: Expired")
+            .unwrap()
+            .contains("expired"));
+        assert!(connect_hint("invalid peer certificate: UnknownIssuer")
+            .unwrap()
+            .contains("clock"));
+        assert!(connect_hint("authorization violation")
+            .unwrap()
+            .contains("credentials"));
+        assert!(connect_hint("Connection refused (os error 61)")
+            .unwrap()
+            .contains("4222"));
+        assert!(connect_hint("something else").is_none());
     }
 
     #[test]

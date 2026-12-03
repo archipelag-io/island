@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The installer verifies SHA-256 checksums and refuses unverified downloads
+- The installer sets the region from the system time zone
+- `--version`; MIT license file
+
+### Changed
+- Startup waits for a real connection and explains why one fails
+- The pairing message says where to pair and that approval follows
+
+### Fixed
+- `region = "auto"` is no longer sent as if it were a region
+- Consumers' prompts are no longer written to the log
+- The config file, which holds a credential, is readable by its owner only
+
 ## [0.6.0] - 2026-10-18
 
 ### Added
