@@ -137,17 +137,9 @@ pub fn select_starter_models(
         }
     }
 
-    // Large tier: 16+ GB RAM, 12+ GB VRAM — diffusers
-    if ram_mb >= 16384 && vram >= 8000 && crate::diffusers_advertised() {
-        #[cfg(feature = "diffusers")]
-        models.push(PreloadEntry {
-            uri: "hf://black-forest-labs/FLUX.1-schnell".into(),
-            name: "FLUX.1-schnell (Diffusers)".into(),
-            min_ram_mb: 16384,
-            min_vram_mb: 8000,
-            runtime: "diffusers",
-        });
-    }
+    // No diffusers entry: the diffusers runtime downloads its components through the
+    // HuggingFace Hub cache, which this single-file model cache does not warm. (The old
+    // entry pointed at FLUX.1-schnell, which the runtime cannot run.)
 
     // XL tier: 24+ GB VRAM — large models
     if vram >= 24000 {
