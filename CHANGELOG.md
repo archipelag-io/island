@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The macOS installer no longer installs Homebrew packages unasked, and no longer reports Docker as ready when Colima failed to start; Docker is optional and its absence is one plain line
+
 ## [0.6.2] - 2026-12-05
 
 ### Fixed

@@ -173,12 +173,6 @@ setup_docker() {
         return
     fi
 
-    if command -v docker >/dev/null 2>&1; then
-        warn "Docker is installed but not running"
-    else
-        info "Docker not found"
-    fi
-
     if [ "$OS_NAME" = "darwin" ]; then
         setup_docker_macos
     elif [ "$OS_NAME" = "linux" ]; then
@@ -187,44 +181,22 @@ setup_docker() {
 }
 
 setup_docker_macos() {
-    # Prefer Colima (lightweight, free) over Docker Desktop (heavy, license required for commercial use)
+    # Docker is optional: chat models and WASM Cargos run without it.
+    # Start Colima if it is already installed; never install anything unasked.
     if command -v colima >/dev/null 2>&1; then
-        info "Starting Colima..."
-        colima start --cpu 2 --memory 4 2>/dev/null && DOCKER_AVAILABLE=true && return
-    fi
-
-    # Check if Homebrew is available
-    if ! command -v brew >/dev/null 2>&1; then
-        warn "Docker is required for container workloads."
-        warn "Install Homebrew first: https://brew.sh"
-        warn "Then run: brew install colima docker && colima start"
-        warn "The Island will run in WASM-only mode for now."
-        DOCKER_AVAILABLE=false
-        return
-    fi
-
-    info "Installing Docker runtime via Colima (lightweight, no Docker Desktop needed)..."
-
-    # Install docker CLI and colima
-    if ! command -v docker >/dev/null 2>&1; then
-        info "Installing Docker CLI..."
-        brew install docker 2>&1 | tail -1
-    fi
-
-    if ! command -v colima >/dev/null 2>&1; then
-        info "Installing Colima..."
-        brew install colima 2>&1 | tail -1
-    fi
-
-    info "Starting Colima VM (this may take a minute on first run)..."
-    if colima start --cpu 2 --memory 4 2>&1 | tail -3; then
-        info "Docker is ready (via Colima)"
-        DOCKER_AVAILABLE=true
+        info "Starting Colima (this may take a minute)..."
+        if colima start --cpu 2 --memory 4 >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+            info "Docker is ready (via Colima)"
+            DOCKER_AVAILABLE=true
+            return
+        fi
+        warn "Colima did not start, so container Cargos are skipped. Chat models still run."
+        warn "To try again later: colima start"
     else
-        warn "Colima failed to start. The Island will run in WASM-only mode."
-        warn "Try manually: colima start"
-        DOCKER_AVAILABLE=false
+        info "Docker isn't running, so container Cargos are skipped. Chat models still run."
+        info "To add Docker later: brew install colima docker && colima start"
     fi
+    DOCKER_AVAILABLE=false
 }
 
 setup_docker_linux() {
