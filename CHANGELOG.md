@@ -7,13 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-05
+
 ### Fixed
 - Islands no longer offer image generation: the image runtime could not run the image Cargos in the catalog, so every image Job failed and cost Karma. `ISLAND_EXPERIMENTAL_DIFFUSERS=1` turns it back on for development
 
 ### Added
 - The Island logs when the team approves it, so operators know Jobs can arrive
 
-## [0.6.1] - 2026-12-03
+## [0.6.1] - 2026-12-05
 
 ### Added
 - The installer verifies SHA-256 checksums and refuses unverified downloads
