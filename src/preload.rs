@@ -138,7 +138,7 @@ pub fn select_starter_models(
     }
 
     // Large tier: 16+ GB RAM, 12+ GB VRAM — diffusers
-    if ram_mb >= 16384 && vram >= 8000 {
+    if ram_mb >= 16384 && vram >= 8000 && crate::diffusers_advertised() {
         #[cfg(feature = "diffusers")]
         models.push(PreloadEntry {
             uri: "hf://black-forest-labs/FLUX.1-schnell".into(),

@@ -11,6 +11,16 @@ mod chat;
 mod config;
 #[cfg(feature = "diffusers")]
 mod diffusers;
+
+/// Whether this Island offers the image (diffusers) runtime to the network.
+///
+/// Off by default: the runtime expects a single `tokenizer.json` at the root of
+/// the model repository, which the image Cargos in the catalog (FLUX.1-schnell,
+/// Stable Diffusion) do not have, so every image Job failed and cost the Island
+/// Karma. Set `ISLAND_EXPERIMENTAL_DIFFUSERS=1` to offer it while working on it.
+pub(crate) fn diffusers_advertised() -> bool {
+    std::env::var("ISLAND_EXPERIMENTAL_DIFFUSERS").is_ok_and(|v| v == "1")
+}
 mod docker;
 mod executor;
 #[cfg(feature = "exo")]
