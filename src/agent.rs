@@ -210,6 +210,9 @@ impl Agent {
         // Subscribe to preload recommendations from coordinator
         let mut preload_subscriber = self.nats.subscribe_preload().await?;
 
+        // Subscribe to control messages (the Coordinator announces approval here)
+        let mut control_subscriber = self.nats.subscribe_control().await?;
+
         let mut consecutive_failures: u32 = 0;
 
         // GPU metrics collector
@@ -396,6 +399,15 @@ impl Agent {
                             } else {
                                 debug!("Job {} not found in active jobs (may have already completed)", cancel.job_id);
                             }
+                        }
+                    }
+                }
+
+                // Control message from the Coordinator
+                msg = control_subscriber.next() => {
+                    if let Some(msg) = msg {
+                        if let Some(notice) = crate::nats::control_notice(&msg.payload) {
+                            info!("{}", notice);
                         }
                     }
                 }
