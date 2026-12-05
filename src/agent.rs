@@ -1519,7 +1519,9 @@ pub(crate) fn compute_performance_estimates_from_capabilities(
     #[cfg(feature = "gguf")]
     runtimes.push("llmcpp".to_string());
     #[cfg(feature = "diffusers")]
-    runtimes.push("diffusers".to_string());
+    if crate::diffusers_advertised() {
+        runtimes.push("diffusers".to_string());
+    }
 
     // Quantization formats this binary can actually execute. Only `gguf`
     // (stock llama.cpp, gated on the `gguf` feature) is advertised today —
@@ -1668,6 +1670,22 @@ mod tests {
         assert_eq!(est.wasm_memory_limit_mb, Some(12288));
         assert!(est.supported_runtimes.contains(&"container".to_string()));
         assert!(est.supported_runtimes.contains(&"wasm".to_string()));
+    }
+
+    #[test]
+    fn image_runtime_is_not_offered_by_default() {
+        if std::env::var("ISLAND_EXPERIMENTAL_DIFFUSERS").is_ok() {
+            return;
+        }
+        let caps = HostCapabilities {
+            gpu_model: None,
+            gpu_vram_mb: None,
+            cpu_cores: 8,
+            ram_mb: 16384,
+            region: None,
+        };
+        let est = compute_performance_estimates_from_capabilities(&caps);
+        assert!(!est.supported_runtimes.contains(&"diffusers".to_string()));
     }
 
     #[test]
