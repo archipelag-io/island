@@ -71,7 +71,7 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-15
             platform: darwin-aarch64
-            features: diffusers,gguf
+            features: diffusers,gguf,metal
             use_cross: false
             binary_name: island
 

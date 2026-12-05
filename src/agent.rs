@@ -1520,7 +1520,7 @@ pub(crate) fn compute_performance_estimates_from_capabilities(
     runtimes.push("llmcpp".to_string());
     #[cfg(feature = "diffusers")]
     if crate::diffusers_advertised() {
-        runtimes.push("diffusers".to_string());
+        runtimes.push(crate::diffusers::ADVERTISED_RUNTIME.to_string());
     }
 
     // Quantization formats this binary can actually execute. Only `gguf`
@@ -1673,10 +1673,7 @@ mod tests {
     }
 
     #[test]
-    fn image_runtime_is_not_offered_by_default() {
-        if std::env::var("ISLAND_EXPERIMENTAL_DIFFUSERS").is_ok() {
-            return;
-        }
+    fn image_runtime_is_advertised_as_sd15_only() {
         let caps = HostCapabilities {
             gpu_model: None,
             gpu_vram_mb: None,
@@ -1685,7 +1682,15 @@ mod tests {
             region: None,
         };
         let est = compute_performance_estimates_from_capabilities(&caps);
+        // A generic "diffusers" would let the Coordinator send this Island
+        // image Cargos it cannot run (FLUX, SD 3.5, video models).
         assert!(!est.supported_runtimes.contains(&"diffusers".to_string()));
+        #[cfg(feature = "diffusers")]
+        assert_eq!(
+            est.supported_runtimes
+                .contains(&"diffusers-sd15".to_string()),
+            crate::diffusers_advertised()
+        );
     }
 
     #[test]
