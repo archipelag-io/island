@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The Island logs when the team approves it, so operators know Jobs can arrive
+
 ## [0.6.1] - 2026-12-03
 
 ### Added

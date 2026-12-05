@@ -577,6 +577,19 @@ impl NatsAgent {
         Ok(subscriber)
     }
 
+    /// Subscribe to control messages for this Island (such as its approval)
+    pub async fn subscribe_control(&self) -> Result<Subscriber> {
+        let subject = format!("host.{}.control", self.host_id);
+        let subscriber = self
+            .client
+            .subscribe(subject.clone())
+            .await
+            .context("Failed to subscribe to control messages")?;
+
+        debug!("Subscribed to control messages on {}", subject);
+        Ok(subscriber)
+    }
+
     /// Subscribe to preload recommendations for this Island
     pub async fn subscribe_preload(&self) -> Result<Subscriber> {
         let subject = subjects::preload(&self.host_id);
@@ -1070,8 +1083,34 @@ fn chrono_timestamp() -> i64 {
         .unwrap_or(0)
 }
 
+/// A control message from the Coordinator, such as `{"type": "approved"}`.
+#[derive(Debug, serde::Deserialize)]
+pub struct ControlMessage {
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+/// What the operator should read for a control message, if anything.
+pub fn control_notice(payload: &[u8]) -> Option<&'static str> {
+    let msg: ControlMessage = serde_json::from_slice(payload).ok()?;
+    match msg.kind.as_str() {
+        "approved" => Some("This Island is approved. It now receives Jobs."),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn approval_control_message_has_a_notice() {
+        assert_eq!(
+            super::control_notice(br#"{"type":"approved"}"#),
+            Some("This Island is approved. It now receives Jobs.")
+        );
+        assert_eq!(super::control_notice(br#"{"type":"other"}"#), None);
+        assert_eq!(super::control_notice(b"not json"), None);
+    }
+
     use super::*;
     use serde_json::json;
 
