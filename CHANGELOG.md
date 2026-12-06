@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-06
+
 ### Added
 - Image generation runs Stable Diffusion 1.5 on the GPU: Metal on Apple Silicon (about a minute per image, against eight on the CPU) and CUDA when built with the `cuda` feature
 - Islands with a usable GPU offer image generation again, advertised as `diffusers-sd15` so they only receive Stable Diffusion 1.5 Cargos
