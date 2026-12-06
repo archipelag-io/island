@@ -132,7 +132,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            curl ca-certificates git build-essential cmake clang libclang-dev pkg-config
+            curl ca-certificates git build-essential cmake clang libclang-dev pkg-config libssl-dev
 
       - uses: actions/checkout@v4
 
