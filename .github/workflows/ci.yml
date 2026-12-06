@@ -126,7 +126,7 @@ jobs:
     # Same image and compute capability as the release build; see release.yml.
     container: nvidia/cuda:12.6.3-devel-ubuntu22.04
     env:
-      CUDA_COMPUTE_CAP: "75"
+      CUDA_COMPUTE_CAP: "80"
     steps:
       - name: Install build tools
         run: |

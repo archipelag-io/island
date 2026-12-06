@@ -153,10 +153,10 @@ jobs:
     # 22.04 keeps glibc at 2.35, like the other Linux builds.
     container: nvidia/cuda:12.6.3-devel-ubuntu22.04
     env:
-      # No GPU on the runner: name the oldest supported one. 7.5 (RTX 20xx, T4)
-      # covers every card that runs Stable Diffusion in F16; newer cards load the
-      # same PTX.
-      CUDA_COMPUTE_CAP: "75"
+      # No GPU on the runner: name the oldest supported one. candle's kernels
+      # need 8.0 (bfloat16 tensor cores): RTX 30xx, A100 and newer, which all
+      # load the same PTX. Older cards fall back to the CPU at startup.
+      CUDA_COMPUTE_CAP: "80"
     steps:
       - name: Install build tools
         run: |

@@ -126,6 +126,14 @@ want_cuda() {
     command -v nvidia-smi >/dev/null 2>&1 || return 1
     nvidia-smi -L 2>/dev/null | grep -q GPU || return 1
 
+    # The CUDA build needs compute capability 8.0 (RTX 30 series, A100 or newer).
+    CAP=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
+    case "$CAP" in
+        [1-7].*)
+            warn "NVIDIA GPU found with compute capability $CAP; image generation needs 8.0 or newer. Installing the regular build."
+            return 1 ;;
+    esac
+
     LIBS=$( (ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null) | awk '{print $1}')
     MISSING=""
     for lib in libcuda.so.1 libcublas.so.12 libcublasLt.so.12 libcurand.so.10 libnvrtc.so.12; do

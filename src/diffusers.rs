@@ -299,7 +299,7 @@ pub(crate) fn select_device() -> (Device, DType) {
         Err(e) => tracing::warn!("Metal unavailable, using the CPU: {}", e),
     }
     #[cfg(feature = "cuda")]
-    match Device::new_cuda(0) {
+    match Device::new_cuda(0).and_then(|device| cuda_probe(&device).map(|_| device)) {
         Ok(device) => {
             info!("Image generation on the NVIDIA GPU (CUDA)");
             return (device, DType::F16);
@@ -307,6 +307,19 @@ pub(crate) fn select_device() -> (Device, DType) {
         Err(e) => tracing::warn!("CUDA unavailable, using the CPU: {}", e),
     }
     (Device::Cpu, DType::F32)
+}
+
+/// Run one small F16 kernel. The release build's kernels target compute
+/// capability 8.0; on older cards loading them fails here, at startup, instead
+/// of on every image Job.
+#[cfg(feature = "cuda")]
+fn cuda_probe(device: &Device) -> candle_core::Result<()> {
+    Tensor::ones((2, 2), DType::F16, device)?
+        .affine(2.0, 1.0)?
+        .to_dtype(DType::F32)?
+        .sum_all()?
+        .to_scalar::<f32>()
+        .map(|_| ())
 }
 
 /// Run the text-to-image pipeline and return PNG bytes.
