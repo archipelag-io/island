@@ -143,8 +143,9 @@ impl Agent {
         model_cache.init().await?;
         state.set_model_cache(model_cache);
 
-        // Connect to NATS
-        let nats = NatsAgent::connect(&config.coordinator.nats_url, host_id).await?;
+        // Connect to NATS, with this Island's own login when it has one
+        let login = island_login(&config, &host_id, &mut state).await;
+        let nats = NatsAgent::connect(&config.coordinator.nats_url, host_id, login).await?;
 
         Ok(Self {
             config,
@@ -407,6 +408,20 @@ impl Agent {
                     if let Some(msg) = msg {
                         if let Some(notice) = crate::nats::control_notice(&msg.payload) {
                             info!("{}", notice);
+                        }
+                        // With its own login the Island's permissions are set when it
+                        // connects, so reconnect to get the approved ones and pick up Jobs.
+                        if crate::nats::is_approval(&msg.payload) && self.nats.has_own_login() {
+                            match self.nats.reconnect().await {
+                                Ok(()) => match self.nats.subscribe_jobs().await {
+                                    Ok(sub) => {
+                                        job_subscriber = sub;
+                                        info!("Reconnected with the approved permissions");
+                                    }
+                                    Err(e) => warn!("Could not subscribe to Jobs after approval: {}", e),
+                                },
+                                Err(e) => warn!("Could not reconnect after approval: {}. Restart the Island to receive Jobs.", e),
+                            }
                         }
                     }
                 }
@@ -1542,6 +1557,73 @@ pub(crate) fn compute_performance_estimates_from_capabilities(
         supported_quantization_formats: quantization_formats,
         nats_rtt_ms: None,
         public_addr: None,
+    }
+}
+
+/// This Island's own NATS login: the stored token, or a new one from the
+/// Coordinator. `None` means "use the login in `nats_url`".
+async fn island_login(
+    config: &AgentConfig,
+    host_id: &str,
+    state: &mut StateManager,
+) -> Option<crate::credentials::IslandLogin> {
+    use crate::credentials::{self, IslandLogin, TokenReply};
+
+    if let Some(token) = state.island_token() {
+        return Some(IslandLogin::new(host_id, token));
+    }
+
+    let api_url = credentials::api_url_for(
+        config.coordinator.api_url.as_deref(),
+        &config.coordinator.nats_url,
+    )?;
+
+    match credentials::request_token(&api_url, host_id, None).await {
+        Ok(TokenReply::Issued(token)) => {
+            if let Err(e) = state.set_island_token(token.clone()).await {
+                // Without saving it the token is lost at the next start, and the
+                // Coordinator will not issue another one for this id.
+                warn!(
+                    "Could not save this Island's token ({}); using the shared login",
+                    e
+                );
+                return None;
+            }
+            info!("This Island now has its own login");
+            Some(IslandLogin::new(host_id, &token))
+        }
+        Ok(TokenReply::NotOffered) => {
+            debug!("The Coordinator does not issue Island tokens yet; using the shared login");
+            None
+        }
+        Ok(TokenReply::AlreadyRegistered) => {
+            warn!(
+                "The Coordinator already issued a token for Island {} that this machine does not have. \
+                 If this Island was moved or reinstalled, copy ~/.island/state.json from the old machine; \
+                 otherwise tell the Archipelag.io team, since someone else may have claimed this Island's id. \
+                 Using the shared login for now.",
+                host_id
+            );
+            None
+        }
+        Ok(TokenReply::Suspended) => {
+            warn!("This Island is suspended or rejected, so it gets no login of its own");
+            None
+        }
+        Ok(TokenReply::Failed(reason)) => {
+            warn!(
+                "Could not get this Island's own login ({}); using the shared login until the next start",
+                reason
+            );
+            None
+        }
+        Err(e) => {
+            warn!(
+                "Could not get this Island's own login ({}); using the shared login",
+                e
+            );
+            None
+        }
     }
 }
 
