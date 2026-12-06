@@ -11,7 +11,8 @@
 //!
 //! ## Update Flow
 //!
-//! 1. Check coordinator for new version (every 30 min)
+//! 1. Check the latest GitHub release for a new version (every 30 min);
+//!    today the Island only announces it, steps 2-5 are not wired up yet
 //! 2. Download new binary to temp location
 //! 3. Verify signature and checksum
 //! 4. Wait for active jobs to complete
@@ -23,11 +24,10 @@ mod verify;
 
 pub use verify::VerifyError;
 
-use crate::config::AgentConfig;
 use semver::Version;
 use serde::Deserialize;
 use std::time::{Duration, Instant};
-use tracing::{debug, info};
+use tracing::debug;
 
 /// Default interval between update checks (30 minutes)
 const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -56,40 +56,50 @@ pub struct UpdateInfo {
     pub release_notes: Option<String>,
 }
 
-/// Update checker that polls the coordinator for new versions
+/// Where the Island looks for new versions: the latest published (non-draft,
+/// non-prerelease) GitHub release. A release can be held back by marking it
+/// as a prerelease.
+const LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/archipelag-io/island/releases/latest";
+
+/// What the operator runs to update, shown with the update notice.
+#[cfg(windows)]
+pub const UPDATE_COMMAND: &str = "irm https://archipelag.io/install.ps1 | iex";
+#[cfg(not(windows))]
+pub const UPDATE_COMMAND: &str = "curl -fsSL https://archipelag.io/install.sh | sh";
+
+/// Update checker that polls GitHub for new versions
 pub struct UpdateChecker {
-    coordinator_url: String,
     current_version: Version,
     platform: String,
-    host_id: String,
     check_interval: Duration,
     last_check: Option<Instant>,
+    /// The newest version already announced, so each one is logged once
+    announced: Option<Version>,
     http_client: reqwest::Client,
 }
 
 impl UpdateChecker {
     /// Create a new update checker
-    pub fn new(config: &AgentConfig, host_id: String) -> Result<Self, UpdateError> {
+    pub fn new() -> Result<Self, UpdateError> {
         let current_version = Version::parse(env!("CARGO_PKG_VERSION"))
             .map_err(|e| UpdateError::VersionParse(e.to_string()))?;
 
         let platform = Self::detect_platform();
 
-        // Extract coordinator URL from NATS URL
-        let coordinator_url = Self::extract_coordinator_url(&config.coordinator.nats_url);
-
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            // GitHub's API refuses requests without a User-Agent
+            .user_agent(concat!("island/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| UpdateError::HttpClient(e.to_string()))?;
 
         Ok(Self {
-            coordinator_url,
             current_version,
             platform,
-            host_id,
             check_interval: DEFAULT_CHECK_INTERVAL,
             last_check: None,
+            announced: None,
             http_client,
         })
     }
@@ -111,14 +121,6 @@ impl UpdateChecker {
         }
     }
 
-    /// Extract HTTP coordinator URL from NATS URL
-    fn extract_coordinator_url(nats_url: &str) -> String {
-        // Convert nats://host:4222 to http://host:4000
-        nats_url
-            .replace("nats://", "http://")
-            .replace(":4222", ":4000")
-    }
-
     /// Check if enough time has passed since last check
     fn should_check(&self) -> bool {
         match self.last_check {
@@ -132,7 +134,7 @@ impl UpdateChecker {
         }
     }
 
-    /// Check for updates from the coordinator
+    /// Check GitHub for a newer release. Returns it once per new version.
     pub async fn check_for_update(&mut self) -> Result<Option<UpdateInfo>, UpdateError> {
         if !self.should_check() {
             debug!("Skipping update check (too soon)");
@@ -141,16 +143,10 @@ impl UpdateChecker {
 
         self.last_check = Some(Instant::now());
 
-        let url = format!(
-            "{}/api/v1/agent/update?version={}&platform={}&host_id={}",
-            self.coordinator_url, self.current_version, self.platform, self.host_id
-        );
-
-        debug!("Checking for updates: {}", url);
-
         let response = self
             .http_client
-            .get(&url)
+            .get(LATEST_RELEASE_URL)
+            .header("Accept", "application/vnd.github+json")
             .send()
             .await
             .map_err(|e| UpdateError::Request(e.to_string()))?;
@@ -162,32 +158,31 @@ impl UpdateChecker {
             )));
         }
 
-        let update_info: UpdateInfo = response
-            .json()
+        let body = response
+            .text()
             .await
-            .map_err(|e| UpdateError::Parse(e.to_string()))?;
+            .map_err(|e| UpdateError::Request(e.to_string()))?;
+        let latest = newer_release(&body, &self.current_version)?;
 
-        if update_info.update_available {
-            info!(
-                "Update available: {} -> {}",
-                update_info.current_version,
-                update_info.latest_version.as_deref().unwrap_or("unknown")
-            );
-
-            // Verify the update info has all required fields
-            if update_info.download_url.is_none()
-                || update_info.signature.is_none()
-                || update_info.checksum_sha256.is_none()
-            {
-                return Err(UpdateError::MissingField(
-                    "download_url, signature, or checksum_sha256".to_string(),
-                ));
+        match latest {
+            Some(version) if self.announced.as_ref() != Some(&version) => {
+                self.announced = Some(version.clone());
+                Ok(Some(UpdateInfo {
+                    update_available: true,
+                    current_version: self.current_version.to_string(),
+                    latest_version: Some(version.to_string()),
+                    is_critical: false,
+                    download_url: None,
+                    signature: None,
+                    checksum_sha256: None,
+                    size_bytes: None,
+                    release_notes: None,
+                }))
             }
-
-            Ok(Some(update_info))
-        } else {
-            debug!("No update available");
-            Ok(None)
+            _ => {
+                debug!("No new update");
+                Ok(None)
+            }
         }
     }
 
@@ -205,6 +200,20 @@ impl UpdateChecker {
     pub fn force_check(&mut self) {
         self.last_check = None;
     }
+}
+
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+}
+
+/// The version in a GitHub "latest release" response, if newer than `current`.
+fn newer_release(body: &str, current: &Version) -> Result<Option<Version>, UpdateError> {
+    let release: GithubRelease =
+        serde_json::from_str(body).map_err(|e| UpdateError::Parse(e.to_string()))?;
+    let version = Version::parse(release.tag_name.trim_start_matches('v'))
+        .map_err(|e| UpdateError::VersionParse(e.to_string()))?;
+    Ok((version > *current).then_some(version))
 }
 
 /// Errors that can occur during update checking
@@ -251,9 +260,19 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_coordinator_url() {
-        let nats_url = "nats://localhost:4222";
-        let http_url = UpdateChecker::extract_coordinator_url(nats_url);
-        assert_eq!(http_url, "http://localhost:4000");
+    fn newer_release_compares_versions() {
+        let current = Version::parse("0.6.3").unwrap();
+        let body = |tag: &str| format!(r#"{{"tag_name":"{tag}","name":"x","draft":false}}"#);
+        assert_eq!(
+            newer_release(&body("v0.6.4"), &current).unwrap(),
+            Some(Version::parse("0.6.4").unwrap())
+        );
+        assert_eq!(newer_release(&body("v0.6.3"), &current).unwrap(), None);
+        assert_eq!(newer_release(&body("v0.6.2"), &current).unwrap(), None);
+        assert_eq!(
+            newer_release(&body("0.7.0"), &current).unwrap(),
+            Some(Version::parse("0.7.0").unwrap())
+        );
+        assert!(newer_release("{}", &current).is_err());
     }
 }

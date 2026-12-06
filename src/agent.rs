@@ -223,14 +223,13 @@ impl Agent {
         cache_cleanup_interval.tick().await; // consume first immediate tick
 
         // Update checker (30 min interval; has internal rate limiting with jitter)
-        let mut update_checker =
-            match UpdateChecker::new(&self.config, self.nats.host_id().to_string()) {
-                Ok(checker) => Some(checker),
-                Err(e) => {
-                    warn!("Failed to initialize update checker: {}", e);
-                    None
-                }
-            };
+        let mut update_checker = match UpdateChecker::new() {
+            Ok(checker) => Some(checker),
+            Err(e) => {
+                warn!("Failed to initialize update checker: {}", e);
+                None
+            }
+        };
         let mut update_check_interval = tokio::time::interval(Duration::from_secs(1800));
         update_check_interval.tick().await; // consume first immediate tick
 
@@ -470,13 +469,13 @@ impl Agent {
                     if let Some(ref mut checker) = update_checker {
                         match checker.check_for_update().await {
                             Ok(Some(info)) => {
+                                // Announce only; installing it is the operator's call.
                                 warn!(
-                                    current = %checker.current_version(),
-                                    latest = ?info.latest_version,
-                                    critical = info.is_critical,
-                                    "Update available"
+                                    "Island {} is available (this Island runs {}). To update, stop the Island and run: {}",
+                                    info.latest_version.as_deref().unwrap_or("?"),
+                                    checker.current_version(),
+                                    crate::update::UPDATE_COMMAND,
                                 );
-                                // Log only — auto-download deferred (placeholder signing key)
                             }
                             Ok(None) => {} // No update or rate-limited
                             Err(e) => debug!(error = %e, "Update check failed"),
