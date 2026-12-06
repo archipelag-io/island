@@ -119,3 +119,42 @@ jobs:
 
       - name: Run tests (gguf feature)
         run: cargo test --features gguf
+
+  ci-cuda:
+    name: CUDA build (linux-x86_64)
+    runs-on: ubuntu-latest
+    # Same image and compute capability as the release build; see release.yml.
+    container: nvidia/cuda:12.6.3-devel-ubuntu22.04
+    env:
+      CUDA_COMPUTE_CAP: "75"
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            curl ca-certificates git build-essential cmake clang libclang-dev pkg-config
+
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cuda-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cuda-cargo-
+
+      - name: Clippy (cuda feature)
+        run: cargo clippy --features diffusers,gguf,cuda -- -D warnings
+
+      - name: Build (links the CUDA libraries)
+        run: cargo build --release --features diffusers,gguf,cuda
