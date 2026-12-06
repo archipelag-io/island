@@ -279,6 +279,49 @@ fn tokenize(tokenizer: &Tokenizer, text: &str, pad_id: u32, max_len: usize) -> R
     Ok(ids)
 }
 
+/// How the Island advertises this runtime: the Coordinator routes a
+/// Stable Diffusion 1.5 Cargo only to Islands that list this exact value.
+pub(crate) const ADVERTISED_RUNTIME: &str = "diffusers-sd15";
+
+/// The fastest device this build can use: Metal on Apple GPUs and CUDA on
+/// NVIDIA GPUs (when built with those features), in half precision; the CPU
+/// in full precision otherwise. `ISLAND_DIFFUSERS_CPU=1` forces the CPU.
+pub(crate) fn select_device() -> (Device, DType) {
+    if std::env::var("ISLAND_DIFFUSERS_CPU").is_ok_and(|v| v == "1") {
+        return (Device::Cpu, DType::F32);
+    }
+    #[cfg(feature = "metal")]
+    match Device::new_metal(0) {
+        Ok(device) => {
+            info!("Image generation on the Apple GPU (Metal)");
+            return (device, DType::F16);
+        }
+        Err(e) => tracing::warn!("Metal unavailable, using the CPU: {}", e),
+    }
+    #[cfg(feature = "cuda")]
+    match Device::new_cuda(0).and_then(|device| cuda_probe(&device).map(|_| device)) {
+        Ok(device) => {
+            info!("Image generation on the NVIDIA GPU (CUDA)");
+            return (device, DType::F16);
+        }
+        Err(e) => tracing::warn!("CUDA unavailable, using the CPU: {}", e),
+    }
+    (Device::Cpu, DType::F32)
+}
+
+/// Run one small F16 kernel. The release build's kernels target compute
+/// capability 8.0; on older cards loading them fails here, at startup, instead
+/// of on every image Job.
+#[cfg(feature = "cuda")]
+fn cuda_probe(device: &Device) -> candle_core::Result<()> {
+    Tensor::ones((2, 2), DType::F16, device)?
+        .affine(2.0, 1.0)?
+        .to_dtype(DType::F32)?
+        .sum_all()?
+        .to_scalar::<f32>()
+        .map(|_| ())
+}
+
 /// Run the text-to-image pipeline and return PNG bytes.
 ///
 /// Blocking and compute-heavy: call from `spawn_blocking`. `on_step` is
@@ -291,8 +334,7 @@ pub(crate) fn generate_png(
     mut on_step: impl FnMut(usize, usize),
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<u8>> {
-    let device = Device::Cpu;
-    let dtype = DType::F32;
+    let (device, dtype) = select_device();
     let GenerationParams {
         prompt,
         negative_prompt,
@@ -355,7 +397,7 @@ pub(crate) fn generate_png(
 
     let latent_shape = (1, 4, height / 8, width / 8);
     let noise = seeded_normal(*seed, 4 * (height / 8) * (width / 8));
-    let mut latents = Tensor::from_vec(noise, latent_shape, &device)?;
+    let mut latents = Tensor::from_vec(noise, latent_shape, &device)?.to_dtype(dtype)?;
     latents = (latents * scheduler.init_noise_sigma())?;
 
     info!("Starting diffusion ({} steps)...", timesteps.len());
@@ -387,7 +429,7 @@ pub(crate) fn generate_png(
 
     info!("Decoding latents to image...");
     let vae_scale = 0.18215f64;
-    let images = vae.decode(&(&latents / vae_scale)?)?;
+    let images = vae.decode(&(&latents / vae_scale)?)?.to_dtype(DType::F32)?;
     let images = ((images / 2.)? + 0.5)?;
     let images = (images.clamp(0f32, 1f32)? * 255.)?.to_dtype(DType::U8)?;
 

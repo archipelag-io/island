@@ -12,16 +12,27 @@ mod config;
 #[cfg(feature = "diffusers")]
 mod diffusers;
 
-/// Whether this Island offers the image (diffusers) runtime to the network.
+/// Whether this Island offers image generation to the network.
 ///
-/// Off by default. The runtime only runs Stable Diffusion 1.5
-/// (`stable-diffusion-v1-5/stable-diffusion-v1-5`); other image Cargos in the
-/// catalog (FLUX.1-schnell, SD 3.5, ...) are rejected with an "Unsupported
-/// image model" error, and advertising the runtime would let the Coordinator
-/// place those Jobs here. Set `ISLAND_EXPERIMENTAL_DIFFUSERS=1` to offer it.
+/// On when this build can use a GPU for it (Metal on Apple GPUs, CUDA on
+/// NVIDIA): Stable Diffusion 1.5 then takes about a minute, against eight on
+/// a CPU, which is over an image Job's time limit. `ISLAND_EXPERIMENTAL_DIFFUSERS=1`
+/// turns it on regardless, `=0` turns it off.
+///
+/// The runtime runs only Stable Diffusion 1.5, so the Island advertises the
+/// capability as `diffusers-sd15` (see `diffusers::ADVERTISED_RUNTIME`); the
+/// Coordinator sends it only Cargos that need exactly that.
 #[cfg(feature = "diffusers")]
 pub(crate) fn diffusers_advertised() -> bool {
-    std::env::var("ISLAND_EXPERIMENTAL_DIFFUSERS").is_ok_and(|v| v == "1")
+    static ADVERTISED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ADVERTISED.get_or_init(|| {
+        match std::env::var("ISLAND_EXPERIMENTAL_DIFFUSERS").as_deref() {
+            Ok("1") => return true,
+            Ok("0") => return false,
+            _ => {}
+        }
+        !diffusers::select_device().0.is_cpu()
+    })
 }
 mod docker;
 mod executor;

@@ -16,6 +16,9 @@ pipeline = ["dep:quinn", "dep:rcgen", "dep:llama-cpp-sys-2", "dep:base64", "dep:
 onnx = ["dep:ort", "dep:ndarray", "dep:tokenizers", "dep:image", "dep:base64"]
 gguf = ["dep:llama-cpp-2", "dep:encoding_rs"]
 diffusers = ["dep:candle-core", "dep:candle-transformers", "dep:candle-nn", "dep:tokenizers", "dep:image", "dep:base64", "dep:hf-hub"]
+# GPU back ends for the image runtime (candle). Metal for Apple GPUs, CUDA for NVIDIA.
+metal = ["diffusers", "candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
+cuda = ["diffusers", "candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 # Exo multi-Island clustering. Delegates sharding to a local `exo` subprocess and
 # talks to it over HTTP, so it needs no native ML deps (reqwest/tokio/serde only).
 exo = []

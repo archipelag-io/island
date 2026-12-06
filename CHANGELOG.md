@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Image generation runs Stable Diffusion 1.5 on the GPU: Metal on Apple Silicon (about a minute per image, against eight on the CPU) and CUDA when built with the `cuda` feature
+- Islands with a usable GPU offer image generation again, advertised as `diffusers-sd15` so they only receive Stable Diffusion 1.5 Cargos
+- A Linux NVIDIA build (`island-<version>-linux-x86_64-cuda`). It needs an RTX 30 series, A100 or newer GPU (compute capability 8.0). The installer picks it when it finds such a GPU and the CUDA 12 libraries (cuBLAS, cuRAND, NVRTC); `ARCHIPELAG_CUDA=0` keeps the regular build
+
 ### Fixed
 - The macOS installer no longer installs Homebrew packages unasked, and no longer reports Docker as ready when Colima failed to start; Docker is optional and its absence is one plain line
 

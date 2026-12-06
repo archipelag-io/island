@@ -117,15 +117,59 @@ guess_region() {
     esac
 }
 
+# The NVIDIA build links the CUDA libraries and does not start without them,
+# so pick it only when the GPU and those libraries are both present.
+# ARCHIPELAG_CUDA=0 always installs the regular build.
+want_cuda() {
+    [ "$PLATFORM" = "linux-x86_64" ] || return 1
+    [ "${ARCHIPELAG_CUDA:-}" != "0" ] || return 1
+    command -v nvidia-smi >/dev/null 2>&1 || return 1
+    nvidia-smi -L 2>/dev/null | grep -q GPU || return 1
+
+    # The CUDA build needs compute capability 8.0 (RTX 30 series, A100 or newer).
+    CAP=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
+    case "$CAP" in
+        [1-7].*)
+            warn "NVIDIA GPU found with compute capability $CAP; image generation needs 8.0 or newer. Installing the regular build."
+            return 1 ;;
+    esac
+
+    LIBS=$( (ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null) | awk '{print $1}')
+    MISSING=""
+    for lib in libcuda.so.1 libcublas.so.12 libcublasLt.so.12 libcurand.so.10 libnvrtc.so.12; do
+        printf '%s\n' "$LIBS" | grep -qx "$lib" || MISSING="$MISSING $lib"
+    done
+    if [ -n "$MISSING" ]; then
+        warn "NVIDIA GPU found, but the CUDA 12 libraries are missing:$MISSING"
+        warn "Installing the regular build, which does not take image Jobs. Install the CUDA 12 runtime libraries and run this installer again to use the GPU."
+        return 1
+    fi
+    return 0
+}
+
 # Download and install the binary
 download_binary() {
-    ASSET_NAME="${BINARY_NAME}-${VERSION}-${PLATFORM}"
     DOWNLOAD_BASE="https://github.com/${REPO}/releases/download/v${VERSION}"
+    mkdir -p "$BIN_DIR"
+
+    if want_cuda; then
+        ASSET_NAME="${BINARY_NAME}-${VERSION}-${PLATFORM}-cuda"
+        info "NVIDIA GPU and CUDA libraries found. Downloading the CUDA build of ${BINARY_NAME} v${VERSION}..."
+        HTTP_CODE=$(curl -fsSL -w '%{http_code}' -o "$BIN_DIR/$BINARY_NAME" "$DOWNLOAD_BASE/${ASSET_NAME}") || true
+        if [ "$HTTP_CODE" = "200" ]; then
+            verify_checksum "$BIN_DIR/$BINARY_NAME" "$ASSET_NAME"
+            chmod +x "$BIN_DIR/$BINARY_NAME"
+            info "Installed to $BIN_DIR/$BINARY_NAME"
+            return
+        fi
+        rm -f "$BIN_DIR/$BINARY_NAME"
+        warn "v${VERSION} has no CUDA build. Installing the regular build."
+    fi
+
+    ASSET_NAME="${BINARY_NAME}-${VERSION}-${PLATFORM}"
     URL="$DOWNLOAD_BASE/${ASSET_NAME}"
 
     info "Downloading ${BINARY_NAME} v${VERSION} for ${PLATFORM}..."
-
-    mkdir -p "$BIN_DIR"
 
     HTTP_CODE=$(curl -fsSL -w '%{http_code}' -o "$BIN_DIR/$BINARY_NAME" "$URL")
     if [ "$HTTP_CODE" != "200" ]; then

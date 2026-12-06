@@ -71,7 +71,7 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-15
             platform: darwin-aarch64
-            features: diffusers,gguf
+            features: diffusers,gguf,metal
             use_cross: false
             binary_name: island
 
@@ -143,9 +143,61 @@ jobs:
           name: ${{ matrix.platform }}
           path: artifacts/
 
+  # NVIDIA build: image generation on CUDA GPUs. A separate download, because it
+  # links the CUDA libraries (cuBLAS, cuRAND, NVRTC) and would not start on a
+  # machine without them. The installer picks it only when those are present.
+  build-cuda:
+    name: Build linux-x86_64-cuda
+    needs: validate
+    runs-on: ubuntu-latest
+    # 22.04 keeps glibc at 2.35, like the other Linux builds.
+    container: nvidia/cuda:12.6.3-devel-ubuntu22.04
+    env:
+      # No GPU on the runner: name the oldest supported one. candle's kernels
+      # need 8.0 (bfloat16 tensor cores): RTX 30xx, A100 and newer, which all
+      # load the same PTX. Older cards fall back to the CPU at startup.
+      CUDA_COMPUTE_CAP: "80"
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            curl ca-certificates git build-essential cmake clang libclang-dev pkg-config libssl-dev
+
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: linux-x86_64-cuda-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            linux-x86_64-cuda-cargo-
+
+      - name: Build
+        run: cargo build --release --features diffusers,gguf,cuda --target x86_64-unknown-linux-gnu
+
+      - name: Prepare artifact
+        run: |
+          mkdir -p artifacts
+          cp target/x86_64-unknown-linux-gnu/release/island artifacts/island
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64-cuda
+          path: artifacts/
+
   release:
     name: Sign & Release
-    needs: [validate, build]
+    needs: [validate, build, build-cuda]
     runs-on: ubuntu-latest
 
     steps:
@@ -161,7 +213,7 @@ jobs:
           SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
         run: |
           VERSION="${{ needs.validate.outputs.version }}"
-          PLATFORMS="linux-x86_64 linux-aarch64 darwin-x86_64 darwin-aarch64 windows-x86_64"
+          PLATFORMS="linux-x86_64 linux-aarch64 darwin-x86_64 darwin-aarch64 windows-x86_64 linux-x86_64-cuda"
 
           mkdir -p release/
 

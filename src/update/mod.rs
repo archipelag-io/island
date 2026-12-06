@@ -100,6 +100,8 @@ impl UpdateChecker {
         let arch = std::env::consts::ARCH;
 
         match (os, arch) {
+            // The CUDA build updates to the CUDA build, not to the CPU one.
+            ("linux", "x86_64") if cfg!(feature = "cuda") => "linux-x86_64-cuda".to_string(),
             ("linux", "x86_64") => "linux-x86_64".to_string(),
             ("linux", "aarch64") => "linux-aarch64".to_string(),
             ("macos", "x86_64") => "darwin-x86_64".to_string(),
