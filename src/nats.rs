@@ -43,8 +43,21 @@ pub mod subjects {
         format!("host.{}.preload", host_id)
     }
 
+    /// Registration on the shared login. Anyone may publish here, so the
+    /// Coordinator refuses it for an Island that has its own login.
     pub const REGISTRATION: &str = "coordinator.hosts.register";
+    /// Pairing on the shared login (see `REGISTRATION`).
     pub const PAIRING: &str = "coordinator.hosts.pairing";
+
+    /// Registration for an Island on its own login: the subject names the Island.
+    pub fn register(host_id: &str) -> String {
+        format!("host.{}.register", host_id)
+    }
+
+    /// Pairing for an Island on its own login.
+    pub fn pairing(host_id: &str) -> String {
+        format!("host.{}.pairing", host_id)
+    }
 }
 
 /// Island capabilities reported during registration
@@ -524,6 +537,25 @@ impl NatsAgent {
         anyhow::bail!("NATS did not reconnect within 30 seconds")
     }
 
+    /// Where to register. On its own login an Island may only publish to its
+    /// own `host.<id>` subjects; on the shared login it uses the shared one.
+    fn registration_subject(&self) -> String {
+        if self.own_login {
+            subjects::register(&self.host_id)
+        } else {
+            subjects::REGISTRATION.to_string()
+        }
+    }
+
+    /// Where to ask for a pairing code (see `registration_subject`).
+    fn pairing_subject(&self) -> String {
+        if self.own_login {
+            subjects::pairing(&self.host_id)
+        } else {
+            subjects::PAIRING.to_string()
+        }
+    }
+
     /// Register this Island with the coordinator
     pub async fn register(&self, capabilities: HostCapabilities) -> Result<()> {
         let msg = RegisterHost {
@@ -535,7 +567,7 @@ impl NatsAgent {
         let payload = serde_json::to_vec(&msg).context("Failed to serialize registration")?;
 
         self.client
-            .publish(subjects::REGISTRATION, payload.into())
+            .publish(self.registration_subject(), payload.into())
             .await
             .context("Failed to publish registration")?;
 
@@ -932,7 +964,7 @@ impl NatsAgent {
         // Send request and wait for response (with 10 second timeout)
         let response = self
             .client
-            .request(subjects::PAIRING, payload.into())
+            .request(self.pairing_subject(), payload.into())
             .await
             .context("Failed to send pairing request")?;
 
@@ -1242,6 +1274,8 @@ mod tests {
     fn test_subject_constants() {
         assert_eq!(subjects::REGISTRATION, "coordinator.hosts.register");
         assert_eq!(subjects::PAIRING, "coordinator.hosts.pairing");
+        assert_eq!(subjects::register("abc"), "host.abc.register");
+        assert_eq!(subjects::pairing("abc"), "host.abc.pairing");
     }
 
     // ========================================================================
