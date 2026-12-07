@@ -38,6 +38,9 @@ pub struct AgentState {
     /// file is written readable by its owner only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub island_token: Option<String>,
+    /// Set while the token waits for its owner to confirm it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_confirmation: Option<crate::credentials::Confirmation>,
 }
 
 /// Write a file readable by its owner only (it may hold the Island's token).
@@ -127,6 +130,23 @@ impl StateManager {
     /// Store a newly issued NATS token
     pub async fn set_island_token(&mut self, token: String) -> Result<()> {
         self.state.island_token = Some(token);
+        self.save().await
+    }
+
+    /// The code that confirms this Island's token, while it is unconfirmed
+    pub fn login_confirmation(&self) -> Option<&crate::credentials::Confirmation> {
+        self.state.login_confirmation.as_ref()
+    }
+
+    /// Remember (or, with `None`, forget) the code that confirms the token
+    pub async fn set_login_confirmation(
+        &mut self,
+        confirmation: Option<crate::credentials::Confirmation>,
+    ) -> Result<()> {
+        if self.state.login_confirmation == confirmation {
+            return Ok(());
+        }
+        self.state.login_confirmation = confirmation;
         self.save().await
     }
 
@@ -377,6 +397,7 @@ mod tests {
             account_id: Some("user-123".to_string()),
             paired_at: Some("1234567890".to_string()),
             island_token: None,
+            login_confirmation: None,
         };
         let json = serde_json::to_string(&state).unwrap();
         assert!(json.contains("\"paired\":true"));
@@ -426,6 +447,7 @@ mod token_tests {
     fn token_survives_a_roundtrip_and_old_files_still_load() {
         let state = AgentState {
             island_token: Some("t0k".to_string()),
+            login_confirmation: None,
             ..Default::default()
         };
         let json = serde_json::to_string(&state).unwrap();

@@ -144,8 +144,20 @@ impl Agent {
         state.set_model_cache(model_cache);
 
         // Connect to NATS, with this Island's own login when it has one
-        let login = island_login(&config, &host_id, &mut state).await;
-        let nats = NatsAgent::connect(&config.coordinator.nats_url, host_id, login).await?;
+        let login = island_login(&config, &host_id, &mut state, None).await;
+        let had_login = login.is_some();
+        let mut nats =
+            NatsAgent::connect(&config.coordinator.nats_url, host_id.clone(), login).await?;
+
+        // The server refused the stored token: revoked, or replaced by another
+        // claim for this id before it was confirmed. Ask for a new one.
+        if had_login && !nats.has_own_login() {
+            let refused = state.island_token().map(str::to_string);
+            if let Some(login) = island_login(&config, &host_id, &mut state, refused).await {
+                nats =
+                    NatsAgent::connect(&config.coordinator.nats_url, host_id, Some(login)).await?;
+            }
+        }
 
         Ok(Self {
             config,
@@ -412,6 +424,10 @@ impl Agent {
                         // With its own login the Island's permissions are set when it
                         // connects, so reconnect to get the approved ones and pick up Jobs.
                         if crate::nats::is_approval(&msg.payload) && self.nats.has_own_login() {
+                            // Also sent when the owner confirms this Island's login
+                            if let Err(e) = self.state.write().await.set_login_confirmation(None).await {
+                                debug!("Could not clear the login confirmation code: {}", e);
+                            }
                             match self.nats.reconnect().await {
                                 Ok(()) => match self.nats.subscribe_jobs().await {
                                     Ok(sub) => {
@@ -1562,15 +1578,38 @@ pub(crate) fn compute_performance_estimates_from_capabilities(
 
 /// This Island's own NATS login: the stored token, or a new one from the
 /// Coordinator. `None` means "use the login in `nats_url`".
+/// Shows the code that confirms this Island's own login.
+fn show_login_confirmation(confirmation: &crate::credentials::Confirmation) {
+    info!("========================================");
+    info!("   CONFIRM THIS ISLAND'S LOGIN: {}", confirmation.code);
+    info!("========================================");
+    info!(
+        "Sign in with the account this Island belongs to and enter the code at {}",
+        confirmation.url
+    );
+    info!("Until then the Island keeps using the shared login. If you already entered it, ignore this.");
+    info!("========================================");
+}
+
+/// This Island's own NATS login: the stored token, or a new one from the
+/// Coordinator. `refused` is a stored token the NATS server refused; it is
+/// sent along so the Coordinator can issue a new one.
 async fn island_login(
     config: &AgentConfig,
     host_id: &str,
     state: &mut StateManager,
+    refused: Option<String>,
 ) -> Option<crate::credentials::IslandLogin> {
     use crate::credentials::{self, IslandLogin, TokenReply};
 
-    if let Some(token) = state.island_token() {
-        return Some(IslandLogin::new(host_id, token));
+    if refused.is_none() {
+        if let Some(token) = state.island_token() {
+            let login = IslandLogin::new(host_id, token);
+            if let Some(confirmation) = state.login_confirmation() {
+                show_login_confirmation(confirmation);
+            }
+            return Some(login);
+        }
     }
 
     let api_url = credentials::api_url_for(
@@ -1578,8 +1617,11 @@ async fn island_login(
         &config.coordinator.nats_url,
     )?;
 
-    match credentials::request_token(&api_url, host_id, None).await {
-        Ok(TokenReply::Issued(token)) => {
+    match credentials::request_token(&api_url, host_id, refused.as_deref()).await {
+        Ok(TokenReply::Issued {
+            token,
+            confirmation,
+        }) => {
             if let Err(e) = state.set_island_token(token.clone()).await {
                 // Without saving it the token is lost at the next start, and the
                 // Coordinator will not issue another one for this id.
@@ -1589,7 +1631,16 @@ async fn island_login(
                 );
                 return None;
             }
-            info!("This Island now has its own login");
+            if let Err(e) = state.set_login_confirmation(confirmation.clone()).await {
+                warn!("Could not save the login confirmation code: {}", e);
+            }
+            match confirmation {
+                Some(ref c) => {
+                    info!("This Island has its own login now; its owner has to confirm it");
+                    show_login_confirmation(c);
+                }
+                None => info!("This Island now has its own login"),
+            }
             Some(IslandLogin::new(host_id, &token))
         }
         Ok(TokenReply::NotOffered) => {

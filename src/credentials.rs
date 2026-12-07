@@ -32,11 +32,24 @@ pub fn inbox_prefix(host_id: &str) -> String {
     format!("_INBOX.{host_id}")
 }
 
+/// The code an Island shows while its own login is unconfirmed. Its owner
+/// enters the code at `url`; until then the login gets only the
+/// permissions of an Island waiting for approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Confirmation {
+    pub code: String,
+    pub url: String,
+}
+
 /// The Coordinator's answer to a token request.
 #[derive(Debug, PartialEq, Eq)]
 pub enum TokenReply {
-    /// A new token (store it; it is shown once).
-    Issued(String),
+    /// A new token (store it; it is shown once), and the code to confirm it
+    /// when the Coordinator wants the owner to confirm it.
+    Issued {
+        token: String,
+        confirmation: Option<Confirmation>,
+    },
     /// The Coordinator does not issue tokens (feature off, or an older Coordinator).
     NotOffered,
     /// The id already has a token and this request did not carry the latest one.
@@ -58,6 +71,10 @@ struct TokenRequest<'a> {
 #[derive(Deserialize)]
 struct TokenResponse {
     token: String,
+    #[serde(default)]
+    confirm_code: Option<String>,
+    #[serde(default)]
+    confirm_url: Option<String>,
 }
 
 /// The Coordinator API to ask for a token: `api_url` from the config, or the
@@ -109,7 +126,18 @@ pub async fn request_token(
 fn classify(status: u16, body: &str) -> TokenReply {
     match status {
         200 | 201 => match serde_json::from_str::<TokenResponse>(body) {
-            Ok(r) if !r.token.is_empty() && !r.token.contains('.') => TokenReply::Issued(r.token),
+            Ok(r) if !r.token.is_empty() && !r.token.contains('.') => TokenReply::Issued {
+                confirmation: r
+                    .confirm_code
+                    .filter(|c| !c.is_empty())
+                    .map(|code| Confirmation {
+                        code,
+                        url: r
+                            .confirm_url
+                            .unwrap_or_else(|| "https://app.archipelag.io/pair".to_string()),
+                    }),
+                token: r.token,
+            },
             _ => TokenReply::Failed("unexpected answer from the Coordinator".to_string()),
         },
         404 | 405 => TokenReply::NotOffered,
@@ -134,11 +162,30 @@ mod tests {
     fn replies_are_classified() {
         assert_eq!(
             classify(201, r#"{"token":"t0k","island_id":"x"}"#),
-            TokenReply::Issued("t0k".into())
+            TokenReply::Issued {
+                token: "t0k".into(),
+                confirmation: None
+            }
         );
         assert_eq!(
             classify(200, r#"{"token":"new"}"#),
-            TokenReply::Issued("new".into())
+            TokenReply::Issued {
+                token: "new".into(),
+                confirmation: None
+            }
+        );
+        assert_eq!(
+            classify(
+                201,
+                r#"{"token":"t","status":"claimed","confirm_code":"ABCD2345","confirm_url":"https://x.test/pair"}"#
+            ),
+            TokenReply::Issued {
+                token: "t".into(),
+                confirmation: Some(Confirmation {
+                    code: "ABCD2345".into(),
+                    url: "https://x.test/pair".into()
+                })
+            }
         );
         assert!(matches!(
             classify(201, r#"{"token":"a.b"}"#),
