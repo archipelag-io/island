@@ -699,7 +699,8 @@ impl Agent {
         &self,
         capabilities: &HostCapabilities,
     ) -> PerformanceEstimates {
-        let estimates = compute_performance_estimates_from_capabilities(capabilities);
+        let estimates =
+            compute_performance_estimates_from_capabilities(capabilities, self.docker.is_some());
 
         debug!(
             "Performance estimates: bandwidth={:?} GB/s, llm_tok_s={:?}, max_containers={:?}, wasm_mem={:?}MB",
@@ -1516,6 +1517,7 @@ pub(crate) fn apply_capability_overrides(
 /// This is the testable core of `Agent::compute_performance_estimates`.
 pub(crate) fn compute_performance_estimates_from_capabilities(
     capabilities: &HostCapabilities,
+    docker_available: bool,
 ) -> PerformanceEstimates {
     let gpu_bw = capabilities
         .gpu_model
@@ -1541,9 +1543,12 @@ pub(crate) fn compute_performance_estimates_from_capabilities(
     // WASM memory: allow up to 75% of RAM for WASM linear memory
     let wasm_mem = capabilities.ram_mb * 3 / 4;
 
-    // Supported runtimes — container and wasm are always available
-    #[allow(unused_mut)]
-    let mut runtimes = vec!["container".to_string(), "wasm".to_string()];
+    // Supported runtimes. WASM is built in; containers only when Docker answered
+    // at startup, or the Coordinator sends Jobs this Island can only fail.
+    let mut runtimes = vec!["wasm".to_string()];
+    if docker_available {
+        runtimes.push("container".to_string());
+    }
     #[cfg(feature = "onnx")]
     runtimes.push("onnx".to_string());
     #[cfg(feature = "gguf")]
@@ -1793,7 +1798,7 @@ mod tests {
             ram_mb: 16384,
             region: None,
         };
-        let est = compute_performance_estimates_from_capabilities(&caps);
+        let est = compute_performance_estimates_from_capabilities(&caps, true);
         assert!(est.gpu_bandwidth_gb_s.is_none());
         assert!(est.estimated_llm_tok_s.is_none());
         // max_containers = min(8/2, 16384/2048) = min(4, 8) = 4
@@ -1805,6 +1810,24 @@ mod tests {
     }
 
     #[test]
+    fn container_runtime_needs_docker() {
+        let caps = HostCapabilities {
+            gpu_model: None,
+            gpu_vram_mb: None,
+            cpu_cores: 8,
+            ram_mb: 16384,
+            region: None,
+        };
+        let without = compute_performance_estimates_from_capabilities(&caps, false);
+        assert!(!without
+            .supported_runtimes
+            .contains(&"container".to_string()));
+        assert!(without.supported_runtimes.contains(&"wasm".to_string()));
+        let with = compute_performance_estimates_from_capabilities(&caps, true);
+        assert!(with.supported_runtimes.contains(&"container".to_string()));
+    }
+
+    #[test]
     fn image_runtime_is_advertised_as_sd15_only() {
         let caps = HostCapabilities {
             gpu_model: None,
@@ -1813,7 +1836,7 @@ mod tests {
             ram_mb: 16384,
             region: None,
         };
-        let est = compute_performance_estimates_from_capabilities(&caps);
+        let est = compute_performance_estimates_from_capabilities(&caps, true);
         // A generic "diffusers" would let the Coordinator send this Island
         // image Cargos it cannot run (FLUX, SD 3.5, video models).
         assert!(!est.supported_runtimes.contains(&"diffusers".to_string()));
@@ -1834,7 +1857,7 @@ mod tests {
             ram_mb: 16384,
             region: None,
         };
-        let est = compute_performance_estimates_from_capabilities(&caps);
+        let est = compute_performance_estimates_from_capabilities(&caps, true);
 
         // `gguf` is advertised iff the runtime is actually linked.
         if cfg!(feature = "gguf") {
@@ -1861,7 +1884,7 @@ mod tests {
             ram_mb: 65536,
             region: Some("us-west".to_string()),
         };
-        let est = compute_performance_estimates_from_capabilities(&caps);
+        let est = compute_performance_estimates_from_capabilities(&caps, true);
         // Should have GPU bandwidth from the lookup table
         assert!(est.gpu_bandwidth_gb_s.is_some());
         assert!(est.estimated_llm_tok_s.is_some());
@@ -1879,7 +1902,7 @@ mod tests {
             ram_mb: 1024,
             region: None,
         };
-        let est = compute_performance_estimates_from_capabilities(&caps);
+        let est = compute_performance_estimates_from_capabilities(&caps, true);
         // min(1/2, 1024/2048) = min(0, 0) = 0, clamped to 1
         assert_eq!(est.max_concurrent_containers, Some(1));
     }
@@ -1893,7 +1916,7 @@ mod tests {
             ram_mb: 8192,
             region: None,
         };
-        let est = compute_performance_estimates_from_capabilities(&caps);
+        let est = compute_performance_estimates_from_capabilities(&caps, true);
         assert_eq!(est.wasm_memory_limit_mb, Some(8192 * 3 / 4));
     }
 }
