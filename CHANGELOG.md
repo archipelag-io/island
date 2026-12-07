@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-07
+
 ### Fixed
 - Islands without Docker no longer tell the Coordinator they can run container Cargos. Those Jobs could only fail and cost the Island Karma
 - The update check works: the Island asks GitHub for the latest release and logs once, with the command to update, when a newer version exists
