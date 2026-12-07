@@ -1587,7 +1587,7 @@ fn show_login_confirmation(confirmation: &crate::credentials::Confirmation) {
         "Sign in with the account this Island belongs to and enter the code at {}",
         confirmation.url
     );
-    info!("Until then the Island keeps using the shared login. If you already entered it, ignore this.");
+    info!("Until then this Island receives no Jobs. If you already entered the code, ignore this.");
     info!("========================================");
 }
 
