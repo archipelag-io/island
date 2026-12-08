@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-08
+
 ### Fixed
 - Model recommendations from the Coordinator were never read ("Failed to parse recommendations" every 15 minutes): the demand score is a decimal, not a whole number
 - Preloading recommended models respects `[preload] enabled = false`, downloads one model at a time (most wanted first), and only when it fits in the free model cache space, so it never evicts a model you already have
