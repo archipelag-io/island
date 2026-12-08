@@ -305,7 +305,7 @@ name = "${HOSTNAME}"
 ${REGION_LINE}
 
 [coordinator]
-nats_url = "tls://island:f925ab35cc3c46e51af6bb9fb900ed47e16c940e4e196bc4@sail.archipelag.io:4222"
+nats_url = "tls://sail.archipelag.io:4222"
 api_url = "https://app.archipelag.io"
 
 [workload]
@@ -337,7 +337,7 @@ require_signature = false
 enabled = true
 require_digest = false
 EOF
-    # The config holds a credential
+    # Keep the config private to this user
     chmod 600 "$CONFIG_FILE"
 }
 
