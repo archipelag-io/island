@@ -125,6 +125,44 @@ impl ModelCache {
         Ok(())
     }
 
+    /// Downloads `uri` for later use, but only if it is not cached yet and fits
+    /// in the cache's free space. Unlike `download_model`, a preload never
+    /// evicts another model: recommendations arrive every few minutes, and
+    /// evicting for them would download the same models over and over.
+    pub async fn preload_if_room(&self, uri: &str, expected_hash: Option<&str>) -> Result<Preload> {
+        let resolved = resolve_uri(uri, self.hf_token.as_deref()).await?;
+        let cache_key = url_to_cache_key(&resolved.url);
+        {
+            let entries = self.entries.read().await;
+            if entries.get(&cache_key).is_some_and(|e| e.path.exists()) {
+                return Ok(Preload::Cached);
+            }
+        }
+
+        let Some(size) = remote_size(&resolved.url, self.hf_token.as_deref()).await else {
+            return Ok(Preload::UnknownSize);
+        };
+        let free = self.free_bytes().await;
+        if size > free {
+            return Ok(Preload::NoRoom { needed: size, free });
+        }
+        self.download_model(uri, expected_hash)
+            .await
+            .map(Preload::Downloaded)
+    }
+
+    /// Cache space not yet used, in bytes.
+    pub async fn free_bytes(&self) -> u64 {
+        let used: u64 = self
+            .entries
+            .read()
+            .await
+            .values()
+            .map(|e| e.size_bytes)
+            .sum();
+        self.max_cache_bytes.saturating_sub(used)
+    }
+
     /// Download a model if not cached, verify hash, return local path.
     ///
     /// Accepts either a direct URL (`https://...`) or a HuggingFace URI
@@ -325,6 +363,49 @@ impl ModelCache {
 // ============================================================================
 // HuggingFace URI resolution
 // ============================================================================
+
+/// What `ModelCache::preload_if_room` did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Preload {
+    /// Already in the cache; nothing downloaded.
+    Cached,
+    Downloaded(PathBuf),
+    /// Skipped: the model would not fit without evicting another one.
+    NoRoom {
+        needed: u64,
+        free: u64,
+    },
+    /// Skipped: the server did not say how large the file is.
+    UnknownSize,
+}
+
+/// The size of the file at `url`, from a HEAD request (redirects followed).
+/// `Content-Length` of the final answer, or HuggingFace's `X-Linked-Size`.
+async fn remote_size(url: &str, hf_token: Option<&str>) -> Option<u64> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .ok()?;
+    let mut request = client.head(url);
+    if let Some(token) = hf_token {
+        request = request.header("Authorization", format!("Bearer {}", token));
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    // Read the header itself: for a HEAD answer reqwest's content_length()
+    // reports the (empty) body.
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+    };
+    header("x-linked-size").or_else(|| header("content-length"))
+}
 
 /// Resolved download information
 struct ResolvedUri {
@@ -709,5 +790,83 @@ mod tests {
             ]
         });
         assert!(find_model_filename_from_api(&body, "test/repo").is_err());
+    }
+
+    /// Answers every request with only headers: a file of `len` bytes.
+    async fn size_only_server(len: u64) -> String {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+            }
+        });
+        format!("http://{}/huge.gguf", addr)
+    }
+
+    fn test_cache(dir: &tempfile::TempDir) -> ModelCache {
+        ModelCache::new(&ModelCacheConfig {
+            max_cache_gb: 1,
+            cache_dir: Some(dir.path().to_string_lossy().to_string()),
+            hf_token: None,
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn preload_downloads_once_then_reports_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = test_cache(&dir);
+        let (url, _hits) = slow_server(b"tiny model".to_vec()).await;
+
+        assert!(matches!(
+            cache.preload_if_room(&url, None).await.unwrap(),
+            Preload::Downloaded(_)
+        ));
+        assert_eq!(
+            cache.preload_if_room(&url, None).await.unwrap(),
+            Preload::Cached
+        );
+        assert_eq!(cache.free_bytes().await, 1024 * 1024 * 1024 - 10);
+    }
+
+    #[tokio::test]
+    async fn preload_never_evicts_for_a_model_that_does_not_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = test_cache(&dir);
+        let (small, _hits) = slow_server(b"tiny model".to_vec()).await;
+        cache.preload_if_room(&small, None).await.unwrap();
+
+        // 2 GB does not fit in a 1 GB cache: skipped, nothing evicted.
+        let huge = size_only_server(2 * 1024 * 1024 * 1024).await;
+        assert_eq!(
+            cache.preload_if_room(&huge, None).await.unwrap(),
+            Preload::NoRoom {
+                needed: 2 * 1024 * 1024 * 1024,
+                free: 1024 * 1024 * 1024 - 10
+            }
+        );
+        assert_eq!(
+            cache.preload_if_room(&small, None).await.unwrap(),
+            Preload::Cached
+        );
+    }
+
+    #[tokio::test]
+    async fn preload_skips_a_file_of_unknown_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = test_cache(&dir);
+        let url = size_only_server(0).await;
+        assert_eq!(
+            cache.preload_if_room(&url, None).await.unwrap(),
+            Preload::UnknownSize
+        );
     }
 }

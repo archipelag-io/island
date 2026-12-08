@@ -382,7 +382,8 @@ pub struct PreloadRecommendation {
     pub runtime_type: String,
     pub estimated_earnings_per_job: Option<String>,
     pub queued_demand: Option<u32>,
-    pub demand_score: Option<u32>,
+    /// 0.0 to 1.0: how much this Cargo is in demand.
+    pub demand_score: Option<f64>,
     pub priority: Option<String>,
 }
 
