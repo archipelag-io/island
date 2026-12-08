@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Model recommendations from the Coordinator were never read ("Failed to parse recommendations" every 15 minutes): the demand score is a decimal, not a whole number
 - Preloading recommended models respects `[preload] enabled = false`, downloads one model at a time (most wanted first), and only when it fits in the free model cache space, so it never evicts a model you already have
+- An Island waiting for approval no longer fills its log with "Permissions Violation" lines: it explains once that NATS refuses its Job subscriptions until it is approved. The hourly renewal of its login ("User Authentication Expired") is no longer logged as a server error
 
 ## [0.7.0] - 2026-12-07
 
