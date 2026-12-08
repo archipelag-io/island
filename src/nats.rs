@@ -450,7 +450,8 @@ impl NatsAgent {
                 .name(format!("island-{}", &host_id[..8]))
                 .connection_timeout(Duration::from_secs(10))
                 .ping_interval(Duration::from_secs(10))
-                .max_reconnects(None); // Reconnect forever
+                .max_reconnects(None) // Reconnect forever
+                .event_callback(|event| async move { log_event(&event) });
             if let Some(ref own) = login {
                 options = options
                     .token(own.nats_token.clone())
@@ -526,6 +527,8 @@ impl NatsAgent {
             .force_reconnect()
             .await
             .context("Failed to reconnect to NATS")?;
+        // Refusals after this point are news again.
+        REFUSAL_EXPLAINED.store(false, std::sync::atomic::Ordering::Relaxed);
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
             if stats.connects.load(std::sync::atomic::Ordering::Relaxed) > before
@@ -1214,6 +1217,56 @@ pub fn control_notice(payload: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// How a NATS connection event is logged.
+#[derive(Debug, PartialEq, Eq)]
+enum EventLog {
+    Info,
+    Debug,
+    /// The server refused a subscription or publish.
+    Refused,
+}
+
+fn classify_event(event: &async_nats::Event) -> EventLog {
+    use async_nats::{Event, ServerError};
+    match event {
+        Event::ServerError(ServerError::Other(message)) => {
+            let message = message.to_lowercase();
+            if message.contains("permissions violation") {
+                EventLog::Refused
+            } else if message.contains("authentication expired") {
+                // The hourly renewal of this Island's login: it reconnects at once.
+                EventLog::Debug
+            } else {
+                EventLog::Info
+            }
+        }
+        _ => EventLog::Info,
+    }
+}
+
+/// Whether a refused subscription has been explained since the last
+/// (re)connect for approval.
+static REFUSAL_EXPLAINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn log_event(event: &async_nats::Event) {
+    match classify_event(event) {
+        EventLog::Info => info!("event: {}", event),
+        EventLog::Debug => debug!("event: {}", event),
+        EventLog::Refused => {
+            if !REFUSAL_EXPLAINED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                info!(
+                    "NATS refused some of this Island's subscriptions ({}). That is expected while \
+                     the Island waits for approval: it receives no Jobs until then and subscribes \
+                     again once approved.",
+                    event
+                );
+            } else {
+                debug!("event: {}", event);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1830,5 +1883,30 @@ mod tests {
         assert!(!resp.success);
         assert_eq!(resp.error, Some("host not approved".to_string()));
         assert_eq!(resp.code, None);
+    }
+
+    #[test]
+    fn pending_refusals_and_login_renewal_are_not_alarming() {
+        use async_nats::{Event, ServerError};
+        let other = |m: &str| Event::ServerError(ServerError::Other(m.to_string()));
+        assert_eq!(
+            classify_event(&other(
+                "Permissions Violation for Subscription to \"host.x.jobs\""
+            )),
+            EventLog::Refused
+        );
+        assert_eq!(
+            classify_event(&other("User Authentication Expired")),
+            EventLog::Debug
+        );
+        assert_eq!(
+            classify_event(&other("maximum payload exceeded")),
+            EventLog::Info
+        );
+        assert_eq!(
+            classify_event(&Event::ServerError(ServerError::AuthorizationViolation)),
+            EventLog::Info
+        );
+        assert_eq!(classify_event(&Event::Disconnected), EventLog::Info);
     }
 }

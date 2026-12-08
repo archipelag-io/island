@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- An Island waiting for approval no longer fills its log with "Permissions Violation" lines: it explains once that NATS refuses its Job subscriptions until it is approved. The hourly renewal of its login ("User Authentication Expired") is no longer logged as a server error
+
 ## [0.7.1] - 2026-12-08
 
 ### Fixed
