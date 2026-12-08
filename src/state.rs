@@ -34,6 +34,31 @@ pub struct AgentState {
     pub account_id: Option<String>,
     /// Timestamp when pairing occurred
     pub paired_at: Option<String>,
+    /// This Island's NATS token (see `crate::credentials`). Secret: the state
+    /// file is written readable by its owner only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub island_token: Option<String>,
+    /// Set while the token waits for its owner to confirm it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_confirmation: Option<crate::credentials::Confirmation>,
+}
+
+/// Write a file readable by its owner only (it may hold the Island's token).
+async fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path).await?;
+    file.write_all(contents).await?;
+    file.flush().await?;
+    // A file created by an older version may still be world-readable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+    }
+    Ok(())
 }
 
 /// State manager for the Island software
@@ -97,6 +122,34 @@ impl StateManager {
         Ok(id)
     }
 
+    /// This Island's stored NATS token, if it has one
+    pub fn island_token(&self) -> Option<&str> {
+        self.state.island_token.as_deref()
+    }
+
+    /// Store a newly issued NATS token
+    pub async fn set_island_token(&mut self, token: String) -> Result<()> {
+        self.state.island_token = Some(token);
+        self.save().await
+    }
+
+    /// The code that confirms this Island's token, while it is unconfirmed
+    pub fn login_confirmation(&self) -> Option<&crate::credentials::Confirmation> {
+        self.state.login_confirmation.as_ref()
+    }
+
+    /// Remember (or, with `None`, forget) the code that confirms the token
+    pub async fn set_login_confirmation(
+        &mut self,
+        confirmation: Option<crate::credentials::Confirmation>,
+    ) -> Result<()> {
+        if self.state.login_confirmation == confirmation {
+            return Ok(());
+        }
+        self.state.login_confirmation = confirmation;
+        self.save().await
+    }
+
     /// Mark this Island as paired
     pub async fn set_paired(&mut self, account_id: Option<String>) -> Result<()> {
         self.state.paired = true;
@@ -110,7 +163,7 @@ impl StateManager {
         let state_file = self.state_dir.join(STATE_FILE);
         let contents =
             serde_json::to_string_pretty(&self.state).context("Failed to serialize state")?;
-        fs::write(&state_file, contents)
+        write_private(&state_file, contents.as_bytes())
             .await
             .context("Failed to write state file")?;
         debug!("State saved to {:?}", state_file);
@@ -343,6 +396,8 @@ mod tests {
             paired: true,
             account_id: Some("user-123".to_string()),
             paired_at: Some("1234567890".to_string()),
+            island_token: None,
+            login_confirmation: None,
         };
         let json = serde_json::to_string(&state).unwrap();
         assert!(json.contains("\"paired\":true"));
@@ -381,5 +436,50 @@ mod tests {
     fn test_chrono_now_returns_numeric() {
         let now = chrono_now();
         assert!(now.parse::<u64>().is_ok(), "Should be a numeric timestamp");
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    #[test]
+    fn token_survives_a_roundtrip_and_old_files_still_load() {
+        let state = AgentState {
+            island_token: Some("t0k".to_string()),
+            login_confirmation: None,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        let back: AgentState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.island_token.as_deref(), Some("t0k"));
+
+        let old: AgentState =
+            serde_json::from_str(r#"{"paired":false,"account_id":null,"paired_at":null}"#).unwrap();
+        assert_eq!(old.island_token, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn state_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("island-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private(&path, b"{\"island_token\":\"x\"}")
+            .await
+            .unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"island_token\":\"x\"}"
+        );
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir(&dir).ok();
     }
 }

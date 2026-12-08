@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-07
+
+### Added
+- Each Island gets its own NATS login. On its first start it asks the Coordinator for a token, keeps it in `~/.island/state.json` (readable by its owner only) and connects with it. The token only grants this Island's own subjects, so no other Island can read its Jobs or speak in its name
+- An Island that was already approved or paired shows an 8-character code the first time it gets its own login. Its owner enters it at app.archipelag.io/pair; until then the Island receives no Jobs. Islands that are new to the network need no code
+- When an Island is approved, or its code is entered, it reconnects on its own and starts receiving Jobs; no restart needed
+
+### Changed
+- Registration and pairing go to the Island's own `host.<id>.register` and `host.<id>.pairing` subjects when it has its own login
+- Until the network switches over, an Island falls back to the shared login when the Coordinator does not issue tokens yet or the NATS server refuses its token, and asks for a new token when its stored one was refused
+
 ## [0.6.4] - 2026-12-07
 
 ### Fixed

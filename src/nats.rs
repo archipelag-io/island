@@ -5,6 +5,8 @@
 use anyhow::{Context, Result};
 use async_nats::jetstream;
 use async_nats::{Client, ConnectOptions, Message, Subscriber};
+
+use crate::credentials::IslandLogin;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -41,8 +43,21 @@ pub mod subjects {
         format!("host.{}.preload", host_id)
     }
 
+    /// Registration on the shared login. Anyone may publish here, so the
+    /// Coordinator refuses it for an Island that has its own login.
     pub const REGISTRATION: &str = "coordinator.hosts.register";
+    /// Pairing on the shared login (see `REGISTRATION`).
     pub const PAIRING: &str = "coordinator.hosts.pairing";
+
+    /// Registration for an Island on its own login: the subject names the Island.
+    pub fn register(host_id: &str) -> String {
+        format!("host.{}.register", host_id)
+    }
+
+    /// Pairing for an Island on its own login.
+    pub fn pairing(host_id: &str) -> String {
+        format!("host.{}.pairing", host_id)
+    }
 }
 
 /// Island capabilities reported during registration
@@ -409,13 +424,20 @@ pub struct PairingResponse {
 pub struct NatsAgent {
     client: Client,
     host_id: String,
+    /// Connected with this Island's own token (not the shared login)
+    own_login: bool,
 }
 
 impl NatsAgent {
     /// Connect to NATS server
-    pub async fn connect(nats_url: &str, host_id: String) -> Result<Self> {
+    pub async fn connect(
+        nats_url: &str,
+        host_id: String,
+        login: Option<IslandLogin>,
+    ) -> Result<Self> {
         // Parse credentials from URL (e.g., tls://user:pass@host:port)
         let (connect_url, credentials) = parse_nats_url(nats_url);
+        let mut login = login;
 
         // Connect for real before going on. With `retry_on_initial_connect` the
         // client reports success immediately and registration and pairing are
@@ -428,7 +450,11 @@ impl NatsAgent {
                 .connection_timeout(Duration::from_secs(10))
                 .ping_interval(Duration::from_secs(10))
                 .max_reconnects(None); // Reconnect forever
-            if let Some((user, pass)) = credentials.clone() {
+            if let Some(ref own) = login {
+                options = options
+                    .token(own.nats_token.clone())
+                    .custom_inbox_prefix(own.inbox_prefix.clone());
+            } else if let Some((user, pass)) = credentials.clone() {
                 options = options.user_and_password(user, pass);
             }
 
@@ -436,6 +462,19 @@ impl NatsAgent {
                 Ok(client) => break client,
                 Err(e) => {
                     let message = error_chain(&e);
+                    // The server does not accept Island tokens yet (or this
+                    // token was revoked): use the shared login from nats_url.
+                    if login.is_some()
+                        && credentials.is_some()
+                        && message.to_lowercase().contains("authorization")
+                    {
+                        warn!(
+                            "The NATS server refused this Island's token ({}). Using the shared login instead.",
+                            message
+                        );
+                        login = None;
+                        continue;
+                    }
                     // Say it once per cause. Digits are ignored because some
                     // messages carry the current time.
                     let cause: String = message.chars().filter(|c| !c.is_ascii_digit()).collect();
@@ -454,9 +493,67 @@ impl NatsAgent {
         };
 
         // Log URL without credentials
-        info!("Connected to NATS at {}", connect_url);
+        let own_login = login.is_some();
+        if own_login {
+            info!(
+                "Connected to NATS at {} with this Island's own login",
+                connect_url
+            );
+        } else {
+            info!("Connected to NATS at {}", connect_url);
+        }
 
-        Ok(Self { client, host_id })
+        Ok(Self {
+            client,
+            host_id,
+            own_login,
+        })
+    }
+
+    /// True when connected with this Island's own token
+    pub fn has_own_login(&self) -> bool {
+        self.own_login
+    }
+
+    /// Reconnect so the server asks the Coordinator again for this Island's
+    /// permissions (after approval they include Jobs). Waits up to 30 seconds
+    /// for the new connection.
+    pub async fn reconnect(&self) -> Result<()> {
+        let stats = self.client.statistics();
+        let before = stats.connects.load(std::sync::atomic::Ordering::Relaxed);
+        self.client
+            .force_reconnect()
+            .await
+            .context("Failed to reconnect to NATS")?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if stats.connects.load(std::sync::atomic::Ordering::Relaxed) > before
+                && self.client.connection_state() == async_nats::connection::State::Connected
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("NATS did not reconnect within 30 seconds")
+    }
+
+    /// Where to register. On its own login an Island may only publish to its
+    /// own `host.<id>` subjects; on the shared login it uses the shared one.
+    fn registration_subject(&self) -> String {
+        if self.own_login {
+            subjects::register(&self.host_id)
+        } else {
+            subjects::REGISTRATION.to_string()
+        }
+    }
+
+    /// Where to ask for a pairing code (see `registration_subject`).
+    fn pairing_subject(&self) -> String {
+        if self.own_login {
+            subjects::pairing(&self.host_id)
+        } else {
+            subjects::PAIRING.to_string()
+        }
     }
 
     /// Register this Island with the coordinator
@@ -470,7 +567,7 @@ impl NatsAgent {
         let payload = serde_json::to_vec(&msg).context("Failed to serialize registration")?;
 
         self.client
-            .publish(subjects::REGISTRATION, payload.into())
+            .publish(self.registration_subject(), payload.into())
             .await
             .context("Failed to publish registration")?;
 
@@ -798,6 +895,16 @@ impl NatsAgent {
     /// Measure round-trip time to the NATS server in milliseconds.
     /// Uses a request/reply on a per-host ping subject. Returns None on timeout or error.
     pub async fn measure_rtt(&self) -> Option<f32> {
+        // An Island's own login may not publish to its own ping subject.
+        if self.own_login {
+            let start = std::time::Instant::now();
+            return self
+                .client
+                .flush()
+                .await
+                .ok()
+                .map(|_| start.elapsed().as_secs_f32() * 1000.0);
+        }
         let subject = format!("host.{}.ping", self.host_id);
         let start = std::time::Instant::now();
 
@@ -857,7 +964,7 @@ impl NatsAgent {
         // Send request and wait for response (with 10 second timeout)
         let response = self
             .client
-            .request(subjects::PAIRING, payload.into())
+            .request(self.pairing_subject(), payload.into())
             .await
             .context("Failed to send pairing request")?;
 
@@ -1091,6 +1198,13 @@ pub struct ControlMessage {
 }
 
 /// What the operator should read for a control message, if anything.
+/// True when a control message says this Island was approved.
+pub fn is_approval(payload: &[u8]) -> bool {
+    serde_json::from_slice::<ControlMessage>(payload)
+        .map(|m| m.kind == "approved")
+        .unwrap_or(false)
+}
+
 pub fn control_notice(payload: &[u8]) -> Option<&'static str> {
     let msg: ControlMessage = serde_json::from_slice(payload).ok()?;
     match msg.kind.as_str() {
@@ -1109,6 +1223,9 @@ mod tests {
         );
         assert_eq!(super::control_notice(br#"{"type":"other"}"#), None);
         assert_eq!(super::control_notice(b"not json"), None);
+        assert!(super::is_approval(br#"{"type":"approved"}"#));
+        assert!(!super::is_approval(br#"{"type":"other"}"#));
+        assert!(!super::is_approval(b"not json"));
     }
 
     use super::*;
@@ -1157,6 +1274,8 @@ mod tests {
     fn test_subject_constants() {
         assert_eq!(subjects::REGISTRATION, "coordinator.hosts.register");
         assert_eq!(subjects::PAIRING, "coordinator.hosts.pairing");
+        assert_eq!(subjects::register("abc"), "host.abc.register");
+        assert_eq!(subjects::pairing("abc"), "host.abc.pairing");
     }
 
     // ========================================================================
