@@ -602,6 +602,10 @@ impl Agent {
 
     /// Fetch preload recommendations from the coordinator HTTP API
     async fn fetch_recommendations(&self) {
+        // Downloads on the operator's behalf need their consent ([preload] enabled).
+        if !self.config.preload.enabled {
+            return;
+        }
         let api_url = match &self.config.coordinator.api_url {
             Some(url) => url,
             None => return, // no API URL configured, skip
@@ -614,51 +618,70 @@ impl Agent {
         );
 
         let client = reqwest::Client::new();
-        match client.get(&url).send().await {
+        let body = match client.get(&url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 match resp.json::<RecommendationsResponse>().await {
-                    Ok(body) => {
-                        info!(
-                            "Received {} recommendation(s) from coordinator",
-                            body.recommendations.len()
-                        );
-                        for rec in body.recommendations {
-                            if let Some(url) = rec.model_url {
-                                let state = self.state.clone();
-                                let hash = rec.model_hash;
-                                let slug = rec.workload_slug.clone();
-                                tokio::spawn(async move {
-                                    let st = state.read().await;
-                                    if let Some(model_cache) = st.model_cache() {
-                                        let model_cache = model_cache.clone();
-                                        drop(st);
-                                        info!("Preloading recommended model: {}", slug);
-                                        match model_cache
-                                            .download_model(&url, hash.as_deref())
-                                            .await
-                                        {
-                                            Ok(path) => {
-                                                info!("Preloaded: {} -> {}", slug, path.display())
-                                            }
-                                            Err(e) => {
-                                                warn!("Preload failed for {}: {}", slug, e)
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                        }
+                    Ok(body) => body,
+                    Err(e) => {
+                        warn!("Failed to parse recommendations: {}", e);
+                        return;
                     }
-                    Err(e) => warn!("Failed to parse recommendations: {}", e),
                 }
             }
             Ok(resp) => {
                 warn!("Recommendations API returned {}", resp.status());
+                return;
             }
             Err(e) => {
                 warn!("Failed to fetch recommendations: {}", e);
+                return;
             }
+        };
+
+        let wanted = models_to_preload(body.recommendations);
+        if wanted.is_empty() {
+            return;
         }
+        // One round at a time: a large download can outlast the 15-minute tick.
+        let Some(running) = PreloadRound::start() else {
+            debug!("Previous recommendation preload still running; skipping this round");
+            return;
+        };
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            let _running = running;
+            let st = state.read().await;
+            let Some(model_cache) = st.model_cache().cloned() else {
+                return;
+            };
+            drop(st);
+            // One download at a time, most wanted first.
+            for rec in wanted {
+                let Some(url) = rec.model_url.as_deref() else {
+                    continue;
+                };
+                let slug = &rec.workload_slug;
+                match model_cache
+                    .preload_if_room(url, rec.model_hash.as_deref())
+                    .await
+                {
+                    Ok(crate::model_cache::Preload::Cached) => {}
+                    Ok(crate::model_cache::Preload::Downloaded(path)) => {
+                        info!("Preloaded recommended model {} -> {}", slug, path.display())
+                    }
+                    Ok(crate::model_cache::Preload::NoRoom { needed, free }) => debug!(
+                        "Not preloading {}: needs {} MB, {} MB free in the model cache",
+                        slug,
+                        needed / 1_048_576,
+                        free / 1_048_576
+                    ),
+                    Ok(crate::model_cache::Preload::UnknownSize) => {
+                        debug!("Not preloading {}: size unknown", slug)
+                    }
+                    Err(e) => warn!("Preload failed for {}: {}", slug, e),
+                }
+            }
+        });
     }
 
     /// Detect Island capabilities
@@ -1683,6 +1706,41 @@ async fn island_login(
     }
 }
 
+/// Recommendations worth preloading: those with a model file, most wanted first.
+fn models_to_preload(
+    mut recs: Vec<crate::nats::PreloadRecommendation>,
+) -> Vec<crate::nats::PreloadRecommendation> {
+    recs.retain(|r| r.model_url.as_deref().is_some_and(|u| !u.is_empty()));
+    recs.sort_by(|a, b| {
+        b.demand_score
+            .unwrap_or(0.0)
+            .total_cmp(&a.demand_score.unwrap_or(0.0))
+    });
+    recs
+}
+
+static PRELOAD_ROUND_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Marks a recommendation preload round as running until dropped.
+struct PreloadRound;
+
+impl PreloadRound {
+    fn start() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        PRELOAD_ROUND_RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| PreloadRound)
+    }
+}
+
+impl Drop for PreloadRound {
+    fn drop(&mut self) {
+        PRELOAD_ROUND_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1918,5 +1976,52 @@ mod tests {
         };
         let est = compute_performance_estimates_from_capabilities(&caps, true);
         assert_eq!(est.wasm_memory_limit_mb, Some(8192 * 3 / 4));
+    }
+
+    fn rec(
+        slug: &str,
+        url: Option<&str>,
+        score: Option<f64>,
+    ) -> crate::nats::PreloadRecommendation {
+        serde_json::from_value(serde_json::json!({
+            "workload_slug": slug, "model_url": url, "runtime_type": "llmcpp", "demand_score": score
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn recommendations_from_the_coordinator_parse() {
+        // Shape of GET /api/v1/island/recommendations (demand_score is a float).
+        let body = r#"{"host_id":"x","recommendations":[{"runtime_type":"llmcpp",
+            "model_url":"https://huggingface.co/a/b/resolve/main/m.gguf",
+            "demand":{"last_1h":0,"last_24h":0,"last_7d":1,"last_30d":3},
+            "model_hash":"sha256:00","workload_slug":"gguf-gemma-3-1b",
+            "estimated_earnings_per_job":"0.10000000","queued_demand":0,"demand_score":0.8},
+            {"runtime_type":"llmcpp","model_url":null,"model_hash":null,"workload_slug":"x",
+            "estimated_earnings_per_job":"0","queued_demand":0,"demand_score":0.0,"demand":{}}]}"#;
+        let parsed: crate::nats::RecommendationsResponse = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed.recommendations.len(), 2);
+        assert_eq!(parsed.recommendations[0].demand_score, Some(0.8));
+    }
+
+    #[test]
+    fn preloads_only_models_most_wanted_first() {
+        let wanted = models_to_preload(vec![
+            rec("low", Some("https://x/l.gguf"), Some(0.1)),
+            rec("none", None, Some(0.9)),
+            rec("empty", Some(""), Some(0.9)),
+            rec("high", Some("https://x/h.gguf"), Some(0.8)),
+            rec("unscored", Some("https://x/u.gguf"), None),
+        ]);
+        let slugs: Vec<_> = wanted.iter().map(|r| r.workload_slug.as_str()).collect();
+        assert_eq!(slugs, ["high", "low", "unscored"]);
+    }
+
+    #[test]
+    fn one_preload_round_at_a_time() {
+        let first = PreloadRound::start().expect("first round starts");
+        assert!(PreloadRound::start().is_none());
+        drop(first);
+        assert!(PreloadRound::start().is_some());
     }
 }
