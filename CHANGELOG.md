@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The quieter NATS log lines from 0.7.2 now take effect: the NATS client library logged every connection event a second time on its own, so "Permissions Violation" and the hourly "User Authentication Expired" still appeared as server errors. Set `RUST_LOG` to see the library's own lines again
+
 ## [0.7.2] - 2026-12-08
 
 ### Fixed

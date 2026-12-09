@@ -137,6 +137,11 @@ struct Args {
     layer_aware: bool,
 }
 
+/// async-nats logs every connection event itself at INFO before handing it to
+/// the Island's event callback (`nats::log_event`), which picks the level and
+/// wording. Keeping the library at WARN leaves the Island's line as the only one.
+const DEFAULT_LOG_FILTER: &str = "info,async_nats=warn";
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Install rustls crypto provider for TLS connections (NATS, OCI registry)
@@ -144,8 +149,9 @@ async fn main() -> Result<()> {
         .install_default()
         .expect("Failed to install rustls crypto provider");
 
-    // Initialize logging with RUST_LOG support (default: info)
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // Initialize logging with RUST_LOG support (default: DEFAULT_LOG_FILTER)
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
 
     if std::env::var("ARCHIPELAG_LOG_JSON").is_ok() {
         // JSON output for production log aggregation
@@ -292,4 +298,15 @@ async fn run_wasm_test(wasm_path: &str, input: &str) -> Result<()> {
     info!("WASM execution complete, exit code: {}", exit_code);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_log_filter_parses_and_quiets_async_nats() {
+        let filter = EnvFilter::try_new(DEFAULT_LOG_FILTER).expect("valid filter");
+        assert!(filter.to_string().contains("async_nats=warn"));
+    }
 }
