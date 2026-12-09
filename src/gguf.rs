@@ -29,7 +29,7 @@ use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{watch, RwLock};
@@ -54,6 +54,12 @@ static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
 /// The most recently used model stays loaded, so back-to-back Jobs on the
 /// same Cargo (an agent's tool loop, a chat) skip the load.
 static LOADED_MODEL: Mutex<Option<(PathBuf, Arc<LlamaModel>)>> = Mutex::new(None);
+
+/// [`tokens_spelling`] results for the loaded model, by text. Finding them
+/// scans the whole vocabulary, and the text (a template's generation
+/// prompt) is the same for every Job on a model.
+type SpellingCache = (PathBuf, HashMap<String, Option<Vec<LlamaToken>>>);
+static SPELLINGS: Mutex<Option<SpellingCache>> = Mutex::new(None);
 
 fn backend() -> Result<&'static LlamaBackend> {
     if let Some(backend) = BACKEND.get() {
@@ -85,6 +91,7 @@ fn load_model(path: &Path) -> Result<Arc<LlamaModel>> {
 pub fn unload_model() {
     let mut slot = LOADED_MODEL.lock().unwrap_or_else(|e| e.into_inner());
     *slot = None;
+    *SPELLINGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// What the generation thread sends back to the async side
@@ -267,6 +274,7 @@ fn render_chat(model: &LlamaModel, request: &ChatRequest) -> Result<Option<ChatT
 /// Grammar sampler for tool calls / JSON output, mirroring llama-server:
 /// lazy grammars only engage once the model starts a tool call.
 fn grammar_sampler(
+    model_path: &Path,
     model: &LlamaModel,
     rendered: &ChatTemplateResult,
 ) -> Result<Option<LlamaSampler>> {
@@ -290,7 +298,7 @@ fn grammar_sampler(
         // token ("<|im_start|>", " assistant"), which the grammar's literal
         // does not have. Feed it tokens that spell the text exactly.
         sampler = new_grammar()?;
-        if let Some(tokens) = tokens_spelling(model, prompt) {
+        if let Some(tokens) = cached_tokens_spelling(model_path, model, prompt) {
             if accept_all(&mut sampler, &tokens) {
                 return Ok(Some(sampler));
             }
@@ -373,6 +381,32 @@ fn accept_all(sampler: &mut LlamaSampler, tokens: &[LlamaToken]) -> bool {
         .all(|&token| sampler.try_accept(token).is_ok())
 }
 
+/// [`tokens_spelling`], remembered per model so only the first Job pays
+/// for the vocabulary scan
+fn cached_tokens_spelling(
+    model_path: &Path,
+    model: &LlamaModel,
+    text: &str,
+) -> Option<Vec<LlamaToken>> {
+    let lookup = |cache: &Option<SpellingCache>| match cache {
+        Some((path, spellings)) if path == model_path => spellings.get(text).cloned(),
+        _ => None,
+    };
+    if let Some(hit) = lookup(&SPELLINGS.lock().unwrap_or_else(|e| e.into_inner())) {
+        return hit;
+    }
+    // Scan without holding the lock
+    let tokens = tokens_spelling(model, text);
+    let mut cache = SPELLINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(&*cache, Some((path, _)) if path == model_path) {
+        *cache = Some((model_path.to_path_buf(), HashMap::new()));
+    }
+    if let Some((_, spellings)) = cache.as_mut() {
+        spellings.insert(text.to_string(), tokens.clone());
+    }
+    tokens
+}
+
 /// Tokens whose pieces concatenate to exactly `text`, longest piece first.
 /// Only used when the tokenizer's own split does not reproduce the text.
 fn tokens_spelling(model: &LlamaModel, text: &str) -> Option<Vec<LlamaToken>> {
@@ -448,7 +482,7 @@ fn generate(
     if let Some(r) = &rendered {
         stops.extend(r.additional_stops.iter().cloned());
         keep_special = preserved_token_ids(&model, &r.preserved_tokens);
-        grammar = grammar_sampler(&model, r)?;
+        grammar = grammar_sampler(model_path, &model, r)?;
         parser = Some(r.parser()?);
     }
 
@@ -512,25 +546,6 @@ fn generate(
     let mut completion_tokens: u64 = 0;
     let mut hit_limit = true;
 
-    // Returns whether the receiver is still there, and whether the parser
-    // understood the text so far
-    let emit = |text: String, parser: &mut Option<ChatParser>, is_partial: bool| -> (bool, bool) {
-        match parser {
-            Some(p) => match p.update(&text, is_partial) {
-                Ok(deltas) => (deltas.into_iter().all(|d| send_delta(tx, d)), true),
-                Err(e) => {
-                    warn!("Response parser failed, sending raw text: {:#}", e);
-                    let sent = text.is_empty() || tx.blocking_send(Event::Text(text)).is_ok();
-                    (sent, false)
-                }
-            },
-            None => (
-                text.is_empty() || tx.blocking_send(Event::Text(text)).is_ok(),
-                false,
-            ),
-        }
-    };
-
     for n_cur in tokens.len()..tokens.len() + max_tokens {
         if *cancel.borrow() {
             hit_limit = false;
@@ -557,7 +572,7 @@ fn generate(
         // until its last byte arrives
         let _ = decoder.decode_to_string(&bytes, &mut piece, false);
         let ready = scanner.push(&piece);
-        if !ready.is_empty() && !emit(ready, &mut parser, true).0 {
+        if !ready.is_empty() && !emit(tx, ready, &mut parser, true).0 {
             break;
         }
         if scanner.stopped() {
@@ -575,7 +590,7 @@ fn generate(
 
     // Flush held-back text and let the parser close any open structure
     let rest = scanner.finish();
-    let (_, parsed) = emit(rest, &mut parser, false);
+    let (_, parsed) = emit(tx, rest, &mut parser, false);
 
     // The final, complete parse; tool call ids match the streamed deltas
     let message = match &parser {
@@ -597,6 +612,48 @@ fn generate(
         finish_reason: chat::finish_reason(has_tool_calls, hit_limit),
         message,
     })
+}
+
+/// What [`emit`] needs from the response parser
+trait ReplyParser {
+    fn update(&mut self, text: &str, is_partial: bool) -> Result<Vec<Value>>;
+}
+
+impl ReplyParser for ChatParser {
+    fn update(&mut self, text: &str, is_partial: bool) -> Result<Vec<Value>> {
+        ChatParser::update(self, text, is_partial)
+    }
+}
+
+/// Send generated text, parsed into deltas when there is a parser. Returns
+/// whether the receiver is still there, and whether the parser understood
+/// the text so far.
+fn emit<P: ReplyParser>(
+    tx: &tokio::sync::mpsc::Sender<Event>,
+    text: String,
+    parser: &mut Option<P>,
+    is_partial: bool,
+) -> (bool, bool) {
+    if let Some(p) = parser {
+        match p.update(&text, is_partial) {
+            Ok(deltas) => return (deltas.into_iter().all(|d| send_delta(tx, d)), true),
+            Err(e) => {
+                // The parser keeps all text it was given and diffs each parse
+                // against the last good one, so a later successful parse
+                // would send this text a second time. Stop using it: the
+                // rest of the reply goes out as raw text.
+                warn!(
+                    "Response parser failed, sending the rest as raw text: {:#}",
+                    e
+                );
+                *parser = None;
+            }
+        }
+    }
+    (
+        text.is_empty() || tx.blocking_send(Event::Text(text)).is_ok(),
+        false,
+    )
 }
 
 /// Forward one parser delta: answer text as plain text, anything else
@@ -686,6 +743,65 @@ mod tests {
             events.push(e);
         }
         Some((gen, events))
+    }
+
+    /// Mimics the shim's parser: it keeps all text and returns the content
+    /// that is new since its last good parse; `fail` lists calls that error.
+    struct FakeParser {
+        text: String,
+        sent: usize,
+        calls: usize,
+        fail: Vec<usize>,
+    }
+
+    impl ReplyParser for FakeParser {
+        fn update(&mut self, text: &str, _is_partial: bool) -> Result<Vec<Value>> {
+            self.calls += 1;
+            self.text.push_str(text);
+            if self.fail.contains(&self.calls) {
+                anyhow::bail!("parse error");
+            }
+            let delta = self.text[self.sent..].to_string();
+            self.sent = self.text.len();
+            Ok(vec![json!({ "content": delta })])
+        }
+    }
+
+    #[test]
+    fn emit_sends_each_piece_once_after_a_parse_failure() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut parser = Some(FakeParser {
+            text: String::new(),
+            sent: 0,
+            calls: 0,
+            fail: vec![2],
+        });
+        let results: Vec<_> = ["Hello", ", wor", "ld", ""]
+            .iter()
+            .enumerate()
+            .map(|(i, piece)| emit(&tx, piece.to_string(), &mut parser, i < 3))
+            .collect();
+        assert!(parser.is_none(), "a failed parser is not used again");
+        assert_eq!(results.last(), Some(&(true, false)));
+        drop(tx);
+        let mut events = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            events.push(e);
+        }
+        assert_eq!(text_of(&events), "Hello, world");
+    }
+
+    #[test]
+    fn emit_reports_a_parsed_reply() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut parser = Some(FakeParser {
+            text: String::new(),
+            sent: 0,
+            calls: 0,
+            fail: vec![],
+        });
+        assert_eq!(emit(&tx, "Hi".into(), &mut parser, false), (true, true));
+        assert!(parser.is_some());
     }
 
     fn text_of(events: &[Event]) -> String {
