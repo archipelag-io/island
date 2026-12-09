@@ -1929,8 +1929,15 @@ mod tests {
             est.supported_runtimes.contains(&"llmcpp".to_string()),
             cfg!(feature = "gguf")
         );
-        #[cfg(feature = "gguf")]
-        assert!(est.supported_runtimes.contains(&"llmcpp-2604".to_string()));
+        // Generations are cumulative: a newer llama.cpp still loads the
+        // models an older one could
+        for generation in ["llmcpp-2604", "llmcpp-2611"] {
+            assert_eq!(
+                est.supported_runtimes.contains(&generation.to_string()),
+                cfg!(feature = "gguf"),
+                "{generation}"
+            );
+        }
     }
 
     #[test]

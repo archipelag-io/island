@@ -231,6 +231,7 @@ impl StopScanner {
     }
 
     /// All text generated so far, minus any stop sequence
+    #[cfg(test)]
     pub fn text(&self) -> &str {
         &self.text
     }
