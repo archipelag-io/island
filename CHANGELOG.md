@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-09
+
 ### Fixed
 - If the response parser fails partway through a reply, the rest of the reply is sent as plain text once; previously text from around the failure could reach the Consumer twice
 
