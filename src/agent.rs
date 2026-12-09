@@ -1575,7 +1575,14 @@ pub(crate) fn compute_performance_estimates_from_capabilities(
     #[cfg(feature = "onnx")]
     runtimes.push("onnx".to_string());
     #[cfg(feature = "gguf")]
-    runtimes.push("llmcpp".to_string());
+    {
+        runtimes.push("llmcpp".to_string());
+        runtimes.extend(
+            crate::gguf::LLAMA_CPP_RUNTIMES
+                .iter()
+                .map(|r| r.to_string()),
+        );
+    }
     #[cfg(feature = "diffusers")]
     if crate::diffusers_advertised() {
         runtimes.push(crate::diffusers::ADVERTISED_RUNTIME.to_string());
@@ -1904,6 +1911,26 @@ mod tests {
                 .contains(&"diffusers-sd15".to_string()),
             crate::diffusers_advertised()
         );
+    }
+
+    #[test]
+    fn perf_estimates_name_the_llama_cpp_generation() {
+        let caps = HostCapabilities {
+            gpu_model: None,
+            gpu_vram_mb: None,
+            cpu_cores: 8,
+            ram_mb: 16384,
+            region: None,
+        };
+        let est = compute_performance_estimates_from_capabilities(&caps, false);
+        // Plain "llmcpp" keeps older Cargos placeable; the generation tag lets
+        // the Coordinator send models that need a newer llama.cpp only here.
+        assert_eq!(
+            est.supported_runtimes.contains(&"llmcpp".to_string()),
+            cfg!(feature = "gguf")
+        );
+        #[cfg(feature = "gguf")]
+        assert!(est.supported_runtimes.contains(&"llmcpp-2604".to_string()));
     }
 
     #[test]
