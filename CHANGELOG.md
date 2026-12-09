@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-09
+
 ### Added
 - The Island loads Gemma 4 and other models released up to April 2026: it bundles a newer llama.cpp and tells the Coordinator so (`llmcpp-2604`), which then sends it the Cargos for those models. Islands on older versions are not sent them, so they never fail those Jobs
 
