@@ -53,6 +53,8 @@ mod layer_executor;
 #[cfg(feature = "pipeline")]
 #[allow(dead_code)]
 mod layer_forward;
+#[cfg(feature = "gguf")]
+mod llama_chat;
 #[cfg(feature = "pipeline")]
 mod logits;
 mod messages;

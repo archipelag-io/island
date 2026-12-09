@@ -14,7 +14,9 @@ path = "src/main.rs"
 default = []
 pipeline = ["dep:quinn", "dep:rcgen", "dep:llama-cpp-sys-2", "dep:base64", "dep:hostname"]
 onnx = ["dep:ort", "dep:ndarray", "dep:tokenizers", "dep:image", "dep:base64"]
-gguf = ["dep:llama-cpp-2", "dep:encoding_rs"]
+# llama.cpp's `common` library renders chat templates and parses tool calls;
+# build.rs compiles a small C++ shim against it (src/llama_chat.cpp).
+gguf = ["dep:llama-cpp-2", "llama-cpp-2/common", "dep:llama-cpp-sys-2", "llama-cpp-sys-2/common", "dep:encoding_rs", "dep:cc"]
 diffusers = ["dep:candle-core", "dep:candle-transformers", "dep:candle-nn", "dep:tokenizers", "dep:image", "dep:base64", "dep:hf-hub"]
 # GPU back ends for the image runtime (candle). Metal for Apple GPUs, CUDA for NVIDIA.
 metal = ["diffusers", "candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
@@ -102,8 +104,8 @@ ort = { version = "2.0.0-rc.12", optional = true }
 ndarray = { version = "0.16", optional = true }
 
 # GGUF/llama.cpp (optional, feature-gated)
-llama-cpp-2 = { version = "0.1.146", optional = true, default-features = false }
-llama-cpp-sys-2 = { version = "0.1.146", optional = true, default-features = false }
+llama-cpp-2 = { version = "0.1.161", optional = true, default-features = false }
+llama-cpp-sys-2 = { version = "0.1.161", optional = true, default-features = false }
 encoding_rs = { version = "0.8", optional = true }
 
 # Diffusers via Candle (optional, feature-gated)
@@ -126,6 +128,10 @@ hostname = { version = "0.4", optional = true }
 
 # GPU detection (NVIDIA)
 # nvml-wrapper = "0.9"  # Uncomment when needed
+
+[build-dependencies]
+# Compiles the chat template / tool-call shim for the `gguf` feature
+cc = { version = "1", optional = true }
 
 [dev-dependencies]
 tokio-test = "0.4"

@@ -18,15 +18,14 @@
 /// that can load them. When `llama-cpp-2` is updated, add the new generation
 /// (YYMM of the bundled llama.cpp) and keep the older ones: the Coordinator
 /// matches tags exactly, and a newer llama.cpp still loads the older models.
-pub(crate) const LLAMA_CPP_RUNTIMES: &[&str] = &["llmcpp-2604"];
+pub(crate) const LLAMA_CPP_RUNTIMES: &[&str] = &["llmcpp-2604", "llmcpp-2611"];
 
 use anyhow::{Context, Result};
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{AddBos, ChatTemplateResult, GrammarTriggerType, LlamaModel};
-use llama_cpp_2::openai::OpenAIChatTemplateParams;
+use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use serde_json::{json, Value};
@@ -38,6 +37,9 @@ use tracing::{info, warn};
 
 use crate::chat::{self, ChatRequest, SamplingParams, StopScanner};
 use crate::config::AgentConfig;
+use crate::llama_chat::{
+    self, ChatParser, ChatTemplateParams, ChatTemplateResult, GrammarTriggerType,
+};
 use crate::nats::{AssignJob, NatsAgent};
 use crate::state::StateManager;
 
@@ -244,7 +246,7 @@ fn render_chat(model: &LlamaModel, request: &ChatRequest) -> Result<Option<ChatT
         Ok(t) => t,
         Err(_) => return Ok(None),
     };
-    let params = OpenAIChatTemplateParams {
+    let params = ChatTemplateParams {
         messages_json: &request.messages_json,
         tools_json: if request.has_tools() {
             request.tools_json.as_deref()
@@ -253,21 +255,13 @@ fn render_chat(model: &LlamaModel, request: &ChatRequest) -> Result<Option<ChatT
         },
         tool_choice: request.tool_choice.as_deref(),
         json_schema: request.json_schema.as_deref(),
-        grammar: None,
         reasoning_format: Some("auto"),
-        chat_template_kwargs: None,
         add_generation_prompt: true,
-        use_jinja: true,
         parallel_tool_calls: request.parallel_tool_calls,
         enable_thinking: request.enable_thinking,
-        add_bos: false,
-        add_eos: false,
         parse_tool_calls: request.has_tools(),
     };
-    let rendered = model
-        .apply_chat_template_oaicompat(&template, &params)
-        .map_err(|e| anyhow::anyhow!("Failed to apply chat template: {:?}", e))?;
-    Ok(Some(rendered))
+    llama_chat::apply_chat_template(model, &template, &params).map(Some)
 }
 
 /// Grammar sampler for tool calls / JSON output, mirroring llama-server:
@@ -280,9 +274,35 @@ fn grammar_sampler(
         return Ok(None);
     };
     if !rendered.grammar_lazy {
-        let sampler = LlamaSampler::grammar(model, grammar, "root")
-            .map_err(|e| anyhow::anyhow!("Invalid grammar: {:?}", e))?;
-        return Ok(Some(sampler));
+        let new_grammar = || {
+            LlamaSampler::grammar(model, grammar, "root")
+                .map_err(|e| anyhow::anyhow!("Invalid grammar: {:?}", e))
+        };
+        // The grammar starts at the assistant turn, but the template already
+        // wrote its opening (e.g. an empty think block) into the prompt.
+        // Advance the grammar past it, as llama.cpp's common sampler does.
+        let prompt = &rendered.generation_prompt;
+        let mut sampler = new_grammar()?;
+        if accept_all(&mut sampler, &prefill_tokens(model, prompt)) {
+            return Ok(Some(sampler));
+        }
+        // Some tokenizers put a space before text that follows a special
+        // token ("<|im_start|>", " assistant"), which the grammar's literal
+        // does not have. Feed it tokens that spell the text exactly.
+        sampler = new_grammar()?;
+        if let Some(tokens) = tokens_spelling(model, prompt) {
+            if accept_all(&mut sampler, &tokens) {
+                return Ok(Some(sampler));
+            }
+        }
+        // Without the prefill the grammar would make the model write the
+        // template's opening again, and the reply would be parsed as garbage
+        // yet end with "stop". Fail the Job instead, as llama.cpp's sampler does.
+        anyhow::bail!(
+            "The structured-output grammar rejects this model's generation prompt ({} bytes); \
+             cannot constrain the reply",
+            prompt.len()
+        );
     }
 
     // Same trigger handling as llama.cpp's common/sampling.cpp
@@ -323,14 +343,72 @@ fn regex_escape(s: &str) -> String {
     out
 }
 
+/// Tokens of the template's generation prompt, skipping a leading space some
+/// tokenizers add before the first special token (as common/sampling.cpp)
+fn prefill_tokens(model: &LlamaModel, generation_prompt: &str) -> Vec<LlamaToken> {
+    if generation_prompt.is_empty() {
+        return Vec::new();
+    }
+    let vocab = model.vocab();
+    let starts_with_space = generation_prompt.starts_with(char::is_whitespace);
+    vocab
+        .tokenize(generation_prompt.as_bytes(), false, true)
+        .into_iter()
+        .enumerate()
+        .filter(|(i, token)| {
+            *i != 0
+                || starts_with_space
+                || !vocab
+                    .token_to_piece(*token, true, None)
+                    .first()
+                    .is_some_and(u8::is_ascii_whitespace)
+        })
+        .map(|(_, token)| token)
+        .collect()
+}
+
+fn accept_all(sampler: &mut LlamaSampler, tokens: &[LlamaToken]) -> bool {
+    tokens
+        .iter()
+        .all(|&token| sampler.try_accept(token).is_ok())
+}
+
+/// Tokens whose pieces concatenate to exactly `text`, longest piece first.
+/// Only used when the tokenizer's own split does not reproduce the text.
+fn tokens_spelling(model: &LlamaModel, text: &str) -> Option<Vec<LlamaToken>> {
+    let vocab = model.vocab();
+    let mut pieces = std::collections::HashMap::new();
+    let mut longest = 0;
+    for token in vocab.tokens() {
+        let piece = vocab.token_to_piece(token, true, None);
+        if !piece.is_empty() && text.as_bytes().windows(piece.len()).any(|w| w == piece) {
+            longest = longest.max(piece.len());
+            pieces.entry(piece).or_insert(token);
+        }
+    }
+    let mut rest = text.as_bytes();
+    let mut tokens = Vec::new();
+    while !rest.is_empty() {
+        let (len, token) = (1..=longest.min(rest.len()))
+            .rev()
+            .find_map(|len| pieces.get(&rest[..len]).map(|t| (len, *t)))?;
+        tokens.push(token);
+        rest = &rest[len..];
+    }
+    Some(tokens)
+}
+
 /// Special tokens the response parser needs to see (e.g. `<tool_call>`)
 fn preserved_token_ids(model: &LlamaModel, preserved: &[String]) -> HashSet<LlamaToken> {
+    let vocab = model.vocab();
     preserved
         .iter()
-        .filter_map(|text| match model.str_to_token(text, AddBos::Never) {
-            Ok(ids) if ids.len() == 1 => Some(ids[0]),
-            _ => None,
-        })
+        .filter_map(
+            |text| match vocab.tokenize(text.as_bytes(), false, true)[..] {
+                [id] => Some(id),
+                _ => None,
+            },
+        )
         .collect()
 }
 
@@ -371,16 +449,15 @@ fn generate(
         stops.extend(r.additional_stops.iter().cloned());
         keep_special = preserved_token_ids(&model, &r.preserved_tokens);
         grammar = grammar_sampler(&model, r)?;
-        parser = Some(
-            r.streaming_state_oaicompat()
-                .map_err(|e| anyhow::anyhow!("Failed to init response parser: {:?}", e))?,
-        );
+        parser = Some(r.parser()?);
     }
 
     // Tokenize and check the prompt fits, leaving room for the answer
-    let tokens = model
-        .str_to_token(&prompt_text, AddBos::Always)
-        .map_err(|e| anyhow::anyhow!("Failed to tokenize prompt: {:?}", e))?;
+    let vocab = model.vocab();
+    let tokens = vocab.tokenize(prompt_text.as_bytes(), true, true);
+    if tokens.is_empty() {
+        anyhow::bail!("Prompt is empty after tokenization");
+    }
     let n_ctx = context_size as usize;
     if tokens.len() + 16 > n_ctx {
         anyhow::bail!(
@@ -435,18 +512,22 @@ fn generate(
     let mut completion_tokens: u64 = 0;
     let mut hit_limit = true;
 
-    let emit = |text: String, parser: &mut Option<_>, is_partial: bool| -> bool {
+    // Returns whether the receiver is still there, and whether the parser
+    // understood the text so far
+    let emit = |text: String, parser: &mut Option<ChatParser>, is_partial: bool| -> (bool, bool) {
         match parser {
-            Some(p) => {
-                match llama_cpp_2::openai::ChatParseStateOaicompat::update(p, &text, is_partial) {
-                    Ok(deltas) => deltas.iter().all(|d| send_delta(tx, d)),
-                    Err(e) => {
-                        warn!("Response parser failed, sending raw text: {:?}", e);
-                        text.is_empty() || tx.blocking_send(Event::Text(text)).is_ok()
-                    }
+            Some(p) => match p.update(&text, is_partial) {
+                Ok(deltas) => (deltas.into_iter().all(|d| send_delta(tx, d)), true),
+                Err(e) => {
+                    warn!("Response parser failed, sending raw text: {:#}", e);
+                    let sent = text.is_empty() || tx.blocking_send(Event::Text(text)).is_ok();
+                    (sent, false)
                 }
-            }
-            None => text.is_empty() || tx.blocking_send(Event::Text(text)).is_ok(),
+            },
+            None => (
+                text.is_empty() || tx.blocking_send(Event::Text(text)).is_ok(),
+                false,
+            ),
         }
     };
 
@@ -460,17 +541,23 @@ fn generate(
         // included); accepting it again would feed the grammar twice
         let token = sampler.sample(&ctx, -1);
 
-        if model.is_eog_token(token) {
+        if vocab.is_eog(token) {
             hit_limit = false;
             break;
         }
         completion_tokens += 1;
 
-        let piece = model
-            .token_to_piece(token, &mut decoder, keep_special.contains(&token), None)
-            .unwrap_or_default();
+        let bytes = vocab.token_to_piece(token, keep_special.contains(&token), None);
+        let mut piece = String::with_capacity(
+            decoder
+                .max_utf8_buffer_length(bytes.len())
+                .unwrap_or(bytes.len() * 3),
+        );
+        // A multi-byte character split across tokens stays in the decoder
+        // until its last byte arrives
+        let _ = decoder.decode_to_string(&bytes, &mut piece, false);
         let ready = scanner.push(&piece);
-        if !ready.is_empty() && !emit(ready, &mut parser, true) {
+        if !ready.is_empty() && !emit(ready, &mut parser, true).0 {
             break;
         }
         if scanner.stopped() {
@@ -488,14 +575,15 @@ fn generate(
 
     // Flush held-back text and let the parser close any open structure
     let rest = scanner.finish();
-    emit(rest, &mut parser, false);
+    let (_, parsed) = emit(rest, &mut parser, false);
 
-    let message = match &rendered {
-        Some(r) => r
-            .parse_response_oaicompat(scanner.text(), false)
-            .ok()
-            .and_then(|m| serde_json::from_str::<Value>(&m).ok()),
-        None => None,
+    // The final, complete parse; tool call ids match the streamed deltas
+    let message = match &parser {
+        Some(p) if parsed => p
+            .message()
+            .map_err(|e| warn!("Could not read the parsed reply: {:#}", e))
+            .ok(),
+        _ => None,
     };
     let has_tool_calls = message
         .as_ref()
@@ -514,8 +602,8 @@ fn generate(
 /// Forward one parser delta: answer text as plain text, anything else
 /// (reasoning, tool calls) as structured JSON. Returns false if the
 /// receiver has gone away.
-fn send_delta(tx: &tokio::sync::mpsc::Sender<Event>, delta_json: &str) -> bool {
-    let Ok(Value::Object(mut delta)) = serde_json::from_str::<Value>(delta_json) else {
+fn send_delta(tx: &tokio::sync::mpsc::Sender<Event>, delta: Value) -> bool {
+    let Value::Object(mut delta) = delta else {
         return true;
     };
     if let Some(Value::String(text)) = delta.remove("content") {

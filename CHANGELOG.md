@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The Island loads models released up to November 2026 (Qwen3.8, Qwen4, Nemotron 3.5, Laguna, Mellum, Muse Glimmer, Nanbeige 4.2 and others): it bundles the November 2026 llama.cpp and tells the Coordinator so (`llmcpp-2611`), next to `llmcpp-2604`. Chat templates, tool calls, reasoning, stop sequences and JSON-schema output work as before
+
 ## [0.8.0] - 2026-12-09
 
 ### Added
