@@ -294,10 +294,15 @@ fn grammar_sampler(
             if accept_all(&mut sampler, &tokens) {
                 return Ok(Some(sampler));
             }
-            sampler = new_grammar()?;
         }
-        warn!("Grammar rejects the template's generation prompt; not prefilling it");
-        return Ok(Some(sampler));
+        // Without the prefill the grammar would make the model write the
+        // template's opening again, and the reply would be parsed as garbage
+        // yet end with "stop". Fail the Job instead, as llama.cpp's sampler does.
+        anyhow::bail!(
+            "The structured-output grammar rejects this model's generation prompt ({} bytes); \
+             cannot constrain the reply",
+            prompt.len()
+        );
     }
 
     // Same trigger handling as llama.cpp's common/sampling.cpp

@@ -77,12 +77,21 @@ mod gguf {
             .expect("DEP_LLAMA_GGML_CMAKE_DIR has an OUT_DIR")
             .to_path_buf();
         let cache = sys_out_dir.join("build").join("CMakeCache.txt");
-        let text = fs::read_to_string(&cache)
-            .unwrap_or_else(|e| panic!("cannot read {}: {e}", cache.display()));
+        let text = fs::read_to_string(&cache).unwrap_or_else(|e| {
+            panic!(
+                "cannot read {}: {e}; set ISLAND_LLAMA_CPP_DIR to the llama.cpp source directory",
+                cache.display()
+            )
+        });
         let source = text
             .lines()
             .find_map(|line| line.strip_prefix("CMAKE_HOME_DIRECTORY:INTERNAL="))
-            .unwrap_or_else(|| panic!("no CMAKE_HOME_DIRECTORY in {}", cache.display()));
+            .unwrap_or_else(|| {
+                panic!(
+                    "no CMAKE_HOME_DIRECTORY in {}; set ISLAND_LLAMA_CPP_DIR to the llama.cpp source directory",
+                    cache.display()
+                )
+            });
         check_source_dir(PathBuf::from(source.trim()))
     }
 
