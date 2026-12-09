@@ -10,6 +10,16 @@
 //! parser turns the raw text into OpenAI-style deltas (content, reasoning,
 //! tool calls).
 
+/// llama.cpp generations this Island can load, advertised next to `llmcpp`.
+///
+/// Models with a newer architecture (Gemma 4 and later) fail to load on an
+/// older llama.cpp, and each failure costs the Island Karma. Their Cargos
+/// require one of these tags, so the Coordinator sends them only to Islands
+/// that can load them. When `llama-cpp-2` is updated, add the new generation
+/// (YYMM of the bundled llama.cpp) and keep the older ones: the Coordinator
+/// matches tags exactly, and a newer llama.cpp still loads the older models.
+pub(crate) const LLAMA_CPP_RUNTIMES: &[&str] = &["llmcpp-2604"];
+
 use anyhow::{Context, Result};
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;

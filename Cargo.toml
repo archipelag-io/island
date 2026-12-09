@@ -102,8 +102,8 @@ ort = { version = "2.0.0-rc.12", optional = true }
 ndarray = { version = "0.16", optional = true }
 
 # GGUF/llama.cpp (optional, feature-gated)
-llama-cpp-2 = { version = "0.1.139", optional = true, default-features = false }
-llama-cpp-sys-2 = { version = "0.1.139", optional = true, default-features = false }
+llama-cpp-2 = { version = "0.1.146", optional = true, default-features = false }
+llama-cpp-sys-2 = { version = "0.1.146", optional = true, default-features = false }
 encoding_rs = { version = "0.8", optional = true }
 
 # Diffusers via Candle (optional, feature-gated)
