@@ -235,6 +235,10 @@ pub struct AssignJob {
     /// Expected digest of the container image (sha256:...)
     /// If provided, the agent will verify the image digest before execution
     pub image_digest: Option<String>,
+    /// The Coordinator requires a valid signature over `image_digest` before
+    /// the image may be pulled (signed container Cargos)
+    #[serde(default)]
+    pub signature_required: bool,
     /// For WASM workloads
     pub wasm_url: Option<String>,
     /// Expected hash of the WASM module
@@ -1375,6 +1379,15 @@ mod tests {
         );
         assert_eq!(job.sandbox_tier, Some("standard".to_string()));
         assert_eq!(job.lease_expires, 1710000000000);
+        assert!(!job.signature_required);
+    }
+
+    #[test]
+    fn test_assign_job_signature_required() {
+        let mut j = full_assign_job_json();
+        j["signature_required"] = json!(true);
+        let job: AssignJob = serde_json::from_value(j).unwrap();
+        assert!(job.signature_required);
     }
 
     #[test]

@@ -93,30 +93,42 @@ max_cached_images = 20
 warm_ttl_seconds = 3600
 
 # =============================================================================
-# CONTAINER SIGNING (cosign verification)
+# CARGO SIGNATURES (cosign format, checked inside the Island)
 # =============================================================================
+# The Coordinator marks signed container Cargos. For those, the Island checks
+# the image's cosign signature (ECDSA P-256 key, legacy ".sig" format) over
+# the pinned digest before pulling. With Docker and at least one trusted key,
+# the Island advertises "container-signed" and is offered signed Cargos.
 
 [signing]
-# Enable workload signature verification (default: true)
+# Check signed Cargos and offer to run them (default: true)
 enabled = true
 
-# Require all workloads to have valid signatures (default: false)
-# Set to true in production for maximum security
+# Also require a valid signature on container Jobs the Coordinator does not
+# mark as signed (default: false)
 require_signature = false
 
-# List of trusted public keys for verification
+# Extra trusted public keys (the Coordinator's are fetched at startup)
 # [[signing.trusted_keys]]
-# name = "archipelag-official"
-# key = "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
+# key_id = "archipelag-cargo-2026"
+# public_key = "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
+# algorithm = "ecdsa-p256"
 
-# URL to fetch trusted keys from coordinator
-# keys_url = "https://archipelag.io/.well-known/cosign-keys.json"
+# Trust the keys the Coordinator publishes (default: true). Set to false to
+# trust only keys bundled with the Island and trusted_keys above, so a
+# compromised Coordinator cannot add a key.
+# trust_coordinator_keys = true
 
-# Registries where unsigned workloads are allowed (dev only)
+# Where to fetch trusted keys, at startup and hourly
+# (default: <coordinator api_url>/api/v1/signing-keys)
+# keys_url = "https://app.archipelag.io/api/v1/signing-keys"
+
+# With require_signature, registries whose images may still run unsigned
+# (dev only; never applies to Cargos the Coordinator marks as signed)
 # unsigned_allowed_registries = ["localhost:5000"]
 
-# Path to cache fetched keys locally
-# key_cache_path = "/tmp/archipelag-keys"
+# File to cache the Coordinator's keys in (default: ~/.island/signing-keys.json)
+# key_cache_path = "/var/lib/island/signing-keys.json"
 
 # =============================================================================
 # REGISTRY ALLOWLIST (supply chain security)

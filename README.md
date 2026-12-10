@@ -21,7 +21,6 @@ The Island software runs on contributor machines and executes Cargos dispatched 
 | Docker | 20.10+ | Container runtime |
 | NVIDIA drivers + Container Toolkit | Optional | GPU workloads |
 | NATS | 2.10+ | Coordinator communication (via `infra/`) |
-| `cosign` | Optional | Container image signature verification |
 
 ## Building
 
@@ -73,9 +72,9 @@ max_cached_images = 20                   # LRU eviction threshold
 warm_ttl_seconds = 3600                  # Warm workload tracking TTL
 
 [signing]
-enabled = true                           # Enable cosign verification
-require_signature = false                # Reject unsigned images
-keys_url = "http://coordinator:4000/api/v1/signing-keys"
+enabled = true                           # Check signed Cargos (cosign format, in-process)
+require_signature = false                # Also require signatures on unmarked container Jobs
+# keys_url = "http://coordinator:4000/api/v1/signing-keys"  # default: <api_url>/api/v1/signing-keys
 
 [registry]
 enabled = true                           # Enable registry allowlist
@@ -148,7 +147,7 @@ src/
 │   └── container.rs         # Docker stats API
 ├── security/
 │   ├── mod.rs
-│   ├── signing.rs           # Cosign container verification
+│   ├── signing.rs           # Cosign signature verification (in-process)
 │   ├── registry.rs          # Registry allowlist enforcement
 │   ├── seccomp.rs           # Seccomp profile generation
 │   └── tls.rs               # TLS certificate pinning (stubbed)

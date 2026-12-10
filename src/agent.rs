@@ -15,7 +15,10 @@ use crate::nats::{
     RecommendationsResponse, SystemMetricsSnapshot,
 };
 use crate::security::registry::RegistryAllowlist;
-use crate::security::signing::SignatureVerifier;
+use crate::security::signing::{
+    normalize_digest, SignatureResult, SignatureVerifier, CARGO_VERIFICATION_FAILED,
+    DIGEST_CONTAINER_RUNTIME, KEY_REFRESH_INTERVAL, SIGNED_CONTAINER_RUNTIME,
+};
 use crate::state::StateManager;
 use crate::update::{unlocks, UpdateChecker};
 use crate::wasm::{WasmConfig, WasmExecutor, WasmOutput};
@@ -80,36 +83,20 @@ impl Agent {
             None => CacheManager::new_without_docker(config.cache.clone()),
         };
 
-        // Initialize signature verifier
-        let mut signature_verifier = SignatureVerifier::new(config.signing.clone());
-
-        // Check if cosign is available
+        // Initialize signature verifier: bundled and configured keys now,
+        // the Coordinator's from the cache; fresh ones arrive from the
+        // background refresh started in `run` (no wait at startup).
+        let signature_verifier = SignatureVerifier::new(config.signing.clone());
         if signature_verifier.is_enabled() {
-            if SignatureVerifier::cosign_available() {
-                info!("Signature verification enabled (cosign available)");
-
-                // Try to load keys from coordinator
-                if let Err(e) = signature_verifier.load_keys_from_coordinator().await {
-                    warn!("Failed to load signing keys from coordinator: {}", e);
-                }
-
-                // Try to load cached keys as fallback
-                if signature_verifier.key_count() == 0 {
-                    if let Err(e) = signature_verifier.load_keys_from_cache().await {
-                        debug!("Failed to load cached signing keys: {}", e);
-                    }
-                }
-
-                info!(
-                    "Signature verifier initialized with {} trusted keys (required: {})",
-                    signature_verifier.key_count(),
-                    signature_verifier.is_required()
-                );
-            } else {
-                warn!("Signature verification enabled but cosign not found - verification will be skipped");
+            if let Err(e) = signature_verifier.load_keys_from_cache().await {
+                debug!("Failed to load cached signing keys: {}", e);
             }
+            info!(
+                "Cargo signature verification enabled ({} trusted keys so far)",
+                signature_verifier.key_count()
+            );
         } else {
-            info!("Signature verification disabled");
+            info!("Cargo signature verification disabled");
         }
 
         // Initialize registry allowlist
@@ -175,6 +162,44 @@ impl Agent {
 
     /// Run the agent
     pub async fn run(&self) -> Result<()> {
+        // Refresh the Coordinator's signing keys now and every hour; the next
+        // heartbeat advertises (or drops) container-signed accordingly
+        if self.signature_verifier.trusts_coordinator_keys() {
+            let verifier = self.signature_verifier.clone();
+            let keys_url = crate::credentials::api_url_for(
+                self.config.coordinator.api_url.as_deref(),
+                &self.config.coordinator.nats_url,
+            )
+            .map(|url| format!("{}/api/v1/signing-keys", url));
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(KEY_REFRESH_INTERVAL);
+                loop {
+                    interval.tick().await;
+                    let before = verifier.can_verify();
+                    match verifier
+                        .load_keys_from_coordinator(keys_url.as_deref())
+                        .await
+                    {
+                        Ok(_) => {
+                            let after = verifier.can_verify();
+                            if after != before {
+                                info!(
+                                    "Cargo signing keys: {} trusted; signed container Cargos {}",
+                                    verifier.key_count(),
+                                    if after {
+                                        "offered"
+                                    } else {
+                                        "no longer offered"
+                                    }
+                                );
+                            }
+                        }
+                        Err(e) => warn!("Could not refresh Cargo signing keys: {:#}", e),
+                    }
+                }
+            });
+        }
+
         // Initialize cache (pre-pull configured images)
         if let Err(e) = self.cache.init().await {
             warn!("Cache initialization failed (non-fatal): {}", e);
@@ -740,8 +765,14 @@ impl Agent {
         &self,
         capabilities: &HostCapabilities,
     ) -> PerformanceEstimates {
-        let estimates =
+        let mut estimates =
             compute_performance_estimates_from_capabilities(capabilities, self.docker.is_some());
+        advertise_container_capabilities(
+            &mut estimates.supported_runtimes,
+            self.docker.is_some(),
+            self.signature_verifier.can_verify(),
+            self.config.signing.require_signature,
+        );
 
         debug!(
             "Performance estimates: bandwidth={:?} GB/s, llm_tok_s={:?}, max_containers={:?}, wasm_mem={:?}MB",
@@ -1268,6 +1299,38 @@ async fn execute_container_job(
         anyhow::bail!("Image not allowed: {}", e);
     }
 
+    // One normalized digest for the signature check, the pull and the
+    // post-pull digest check
+    let digest = match job.image_digest.as_deref().filter(|d| !d.is_empty()) {
+        Some(d) => Some(
+            normalize_digest(d)
+                .map_err(|e| anyhow::anyhow!("{}: {}", CARGO_VERIFICATION_FAILED, e))?,
+        ),
+        None => None,
+    };
+
+    // Check the signature before pulling
+    match signature_verifier
+        .verify(&image, digest.as_deref(), job.signature_required)
+        .await
+    {
+        Ok(SignatureResult::Valid { key_id, issuer }) => {
+            info!(
+                "Signature verified for {} with key {} (issuer: {:?})",
+                image, key_id, issuer
+            );
+        }
+        Ok(SignatureResult::Skipped) => {}
+        Err(e) => {
+            error!("Signature verification failed for {}: {}", image, e);
+            anyhow::bail!("{}: {}", CARGO_VERIFICATION_FAILED, e);
+        }
+    }
+
+    // With a pinned digest, pull and run exactly that digest (the signed
+    // one), not whatever the tag points to now
+    let image = docker::build_image_reference(&image, digest.as_deref());
+
     info!("Executing container workload: {}", image);
 
     // Ensure image is available (pre-pull if not cached)
@@ -1311,7 +1374,7 @@ async fn execute_container_job(
         input: input_json,
         gpu_devices: config.workload.gpu_devices.clone(),
         timeout_seconds: DEFAULT_CONTAINER_TIMEOUT_SECS,
-        expected_digest: job.image_digest.clone(),
+        expected_digest: digest.clone(),
         memory_bytes,
         read_only_rootfs: limits.read_only_rootfs,
         tmpfs_mounts,
@@ -1324,11 +1387,10 @@ async fn execute_container_job(
     // Create channel for container output
     let (output_tx, mut output_rx) = mpsc::channel::<ContainerOutput>(256);
 
-    // Spawn container runner with signature verification
+    // Spawn container runner (digest check and sandbox limits)
     let docker_clone = docker.clone();
-    let verifier = Some(signature_verifier.clone());
     let container_handle = tokio::spawn(async move {
-        docker::run_verified_container(&docker_clone, container_config, verifier, output_tx).await
+        docker::run_verified_container(&docker_clone, container_config, output_tx).await
     });
 
     // Track output
@@ -1551,6 +1613,34 @@ pub(crate) fn apply_capability_overrides(
     }
 
     capabilities
+}
+
+/// Container capabilities beyond plain `container`:
+/// - `container-digest`: with Docker, this Island pulls a pinned digest by
+///   digest, so the Coordinator may send it one (older Islands pull the tag
+///   and fail when it has moved).
+/// - `container-signed`: with Docker and a trusted key it checks signatures.
+///   Without the tag the Coordinator sends it no signed Cargo, so none can
+///   fail here.
+///
+/// An Island that requires signatures on every container Job
+/// (`require_signature`) stops advertising plain `container`, so it is not
+/// sent unsigned Cargos it would refuse.
+fn advertise_container_capabilities(
+    runtimes: &mut Vec<String>,
+    docker_available: bool,
+    can_verify: bool,
+    require_signature: bool,
+) {
+    if require_signature {
+        runtimes.retain(|r| r != "container");
+    }
+    if docker_available {
+        runtimes.push(DIGEST_CONTAINER_RUNTIME.to_string());
+    }
+    if docker_available && can_verify {
+        runtimes.push(SIGNED_CONTAINER_RUNTIME.to_string());
+    }
 }
 
 /// Compute performance estimates from hardware capabilities (pure logic).
@@ -1903,6 +1993,30 @@ mod tests {
         assert!(without.supported_runtimes.contains(&"wasm".to_string()));
         let with = compute_performance_estimates_from_capabilities(&caps, true);
         assert!(with.supported_runtimes.contains(&"container".to_string()));
+    }
+
+    #[test]
+    fn signed_containers_need_docker_and_a_key() {
+        let advertised = |docker, verify, require| {
+            let mut runtimes = vec!["wasm".to_string(), "container".to_string()];
+            advertise_container_capabilities(&mut runtimes, docker, verify, require);
+            runtimes
+        };
+        assert_eq!(
+            advertised(true, true, false),
+            ["wasm", "container", "container-digest", "container-signed"]
+        );
+        assert_eq!(
+            advertised(true, false, false),
+            ["wasm", "container", "container-digest"]
+        );
+        assert_eq!(advertised(false, true, false), ["wasm", "container"]);
+        // Requiring signatures on every Job drops plain containers
+        assert_eq!(
+            advertised(true, true, true),
+            ["wasm", "container-digest", "container-signed"]
+        );
+        assert_eq!(advertised(true, false, true), ["wasm", "container-digest"]);
     }
 
     #[test]
