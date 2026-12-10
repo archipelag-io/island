@@ -12,14 +12,12 @@ use bollard::models::{DeviceRequest, HostConfig};
 use bollard::Docker;
 use futures_util::StreamExt;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::security::seccomp::{ProfileType, SeccompProfile};
-use crate::security::signing::{SignatureResult, SignatureVerifier};
 
 /// Connect to the Docker daemon
 pub async fn connect() -> Result<Docker> {
@@ -226,43 +224,24 @@ pub enum ContainerOutput {
     },
 }
 
-/// Run a container with full security verification and stream its output.
+/// Run a container with digest verification and sandbox limits, and stream
+/// its output.
 ///
 /// This function performs:
-/// 1. Signature verification (if verifier is provided and enabled)
+/// 1. Sandbox tier resource limits (if sandbox_tier is specified)
 /// 2. Digest verification (if expected_digest is provided)
-/// 3. Sandbox tier resource limits (if sandbox_tier is specified)
-/// 4. Container execution with timeout
+/// 3. Container execution with timeout
+///
+/// Signatures are checked before the image is pulled, in the Job runner
+/// (`SignatureVerifier::verify`).
 ///
 /// Returns the exit code (or -1 for timeout).
 pub async fn run_verified_container(
     docker: &Docker,
     mut config: ContainerConfig,
-    verifier: Option<Arc<SignatureVerifier>>,
     output_tx: mpsc::Sender<ContainerOutput>,
 ) -> Result<i64> {
-    // Step 1: Verify signature if verifier is provided
-    if let Some(ref verifier) = verifier {
-        let image_ref = build_image_reference(&config.image, config.expected_digest.as_deref());
-
-        match verifier.verify(&image_ref).await {
-            Ok(SignatureResult::Valid { key_id, issuer }) => {
-                info!(
-                    "Signature verified for {} with key {} (issuer: {:?})",
-                    config.image, key_id, issuer
-                );
-            }
-            Ok(SignatureResult::Skipped) => {
-                debug!("Signature verification skipped for {}", config.image);
-            }
-            Err(e) => {
-                error!("Signature verification failed for {}: {}", config.image, e);
-                anyhow::bail!("Signature verification failed: {}", e);
-            }
-        }
-    }
-
-    // Step 2: Apply sandbox tier resource limits
+    // Step 1: Apply sandbox tier resource limits
     if config.sandbox_tier.is_some() {
         config.apply_sandbox_tier();
         debug!(
@@ -274,29 +253,31 @@ pub async fn run_verified_container(
         );
     }
 
-    // Step 3: Run the container
+    // Step 2 and 3: verify the digest, then run the container
     run_container_streaming(docker, config, output_tx).await
 }
 
-/// Build the full image reference with digest for verification
+/// The image reference pinned to `digest`: `repo@sha256:...`. A digest from
+/// the Coordinator replaces any tag or digest the image name carries.
 pub(crate) fn build_image_reference(image: &str, digest: Option<&str>) -> String {
-    match digest {
-        Some(d) if !d.is_empty() => {
-            // If image already contains @sha256:, use as-is
-            if image.contains('@') {
-                image.to_string()
-            } else {
-                // Append digest
-                let d = if d.starts_with("sha256:") {
-                    d.to_string()
-                } else {
-                    format!("sha256:{}", d)
-                };
-                format!("{}@{}", image.split(':').next().unwrap_or(image), d)
-            }
-        }
-        _ => image.to_string(),
-    }
+    let Some(d) = digest.filter(|d| !d.is_empty()) else {
+        return image.to_string();
+    };
+    let d = if d.starts_with("sha256:") {
+        d.to_string()
+    } else {
+        format!("sha256:{}", d)
+    };
+
+    // Drop an existing digest, then a tag (a colon after the last slash, so a
+    // registry port such as localhost:5000 stays)
+    let repo = image.split('@').next().unwrap_or(image);
+    let name_start = repo.rfind('/').map_or(0, |i| i + 1);
+    let repo = match repo[name_start..].find(':') {
+        Some(i) => &repo[..name_start + i],
+        None => repo,
+    };
+    format!("{}@{}", repo, d)
 }
 
 /// Run a container and stream its output through a channel.
@@ -710,11 +691,18 @@ mod tests {
     }
 
     #[test]
-    fn build_image_reference_already_contains_digest() {
+    fn build_image_reference_digest_from_coordinator_wins() {
         let image = "myregistry/myimage@sha256:existingdigest";
         let result = build_image_reference(image, Some("sha256:otherdigest"));
-        // Should keep the original image reference unchanged
-        assert_eq!(result, image);
+        assert_eq!(result, "myregistry/myimage@sha256:otherdigest");
+    }
+
+    #[test]
+    fn build_image_reference_keeps_registry_port() {
+        let result = build_image_reference("localhost:5000/myimage:v1", Some("sha256:abc"));
+        assert_eq!(result, "localhost:5000/myimage@sha256:abc");
+        let result = build_image_reference("localhost:5000/myimage", Some("sha256:abc"));
+        assert_eq!(result, "localhost:5000/myimage@sha256:abc");
     }
 
     // ── interpret_exit_code ────────────────────────────────────────

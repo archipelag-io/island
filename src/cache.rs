@@ -186,9 +186,10 @@ impl CacheManager {
         cache.clear();
 
         for image in images {
-            // Get the repo tags as the image names
-            for tag in &image.repo_tags {
-                if tag != "<none>:<none>" {
+            // Name an image by its tags and by its digests (`repo@sha256:...`,
+            // how a pinned Cargo image is pulled)
+            for tag in image.repo_tags.iter().chain(image.repo_digests.iter()) {
+                if tag != "<none>:<none>" && tag != "<none>@<none>" {
                     let cached = CachedImage {
                         image: tag.clone(),
                         digest: Some(image.id.clone()),
@@ -233,6 +234,14 @@ impl CacheManager {
             }
             debug!("Image {} already cached", image);
             return Ok(false); // false = didn't need to pull
+        }
+
+        // A digest reference Docker already holds needs no registry round
+        // trip, even if the cache list has not caught up
+        if image.contains('@') && docker.inspect_image(image).await.is_ok() {
+            debug!("Image {} already present", image);
+            self.refresh_image_cache().await?;
+            return Ok(false);
         }
 
         // Pull the image

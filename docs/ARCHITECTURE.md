@@ -35,7 +35,7 @@ src/
 │   ├── gpu.rs           # nvidia-smi integration
 │   └── container.rs     # Docker stats
 ├── security/            # Hardening
-│   ├── signing.rs       # cosign verification
+│   ├── signing.rs       # cosign signature verification (in-process)
 │   ├── registry.rs      # Allowlists
 │   ├── seccomp.rs       # Syscall filtering
 │   └── tls.rs           # Certificate pinning

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - The Island runs models whose weights are split across several files (llama.cpp's `<name>-00001-of-0000N.gguf`). A Cargo names the first shard and pins one SHA-256 per shard; the Island downloads every shard into the model's cache directory, checks each against its hash, and llama.cpp loads them together. It tells the Coordinator so with `-split` runtime tags (`llmcpp-split`, `llmcpp-2604-split`, `llmcpp-2611-split`), so older Islands are never sent a split Cargo
+- Signed container Cargos: when the Coordinator marks a Job as signed, the Island checks the image's cosign signature against its trusted keys before pulling, then pulls and runs exactly the signed digest. A Job that fails the check reports "Cargo verification failed". The check runs inside the Island, so the `cosign` program is no longer needed
+- The Island fetches the Coordinator's Cargo signing keys in the background at startup and every hour (`/api/v1/signing-keys`, or `keys_url`), without delaying startup. It caches them in `~/.island/signing-keys.json`, and a key the Coordinator revokes is dropped at the next refresh. With Docker and at least one key it advertises `container-signed` (from the next heartbeat on), so signed Cargos only go to Islands that can check them
+- `trust_coordinator_keys = false` makes the Island trust only keys bundled with it and `trusted_keys` from its config, so a compromised Coordinator cannot add a key. A key id that is already trusted cannot be replaced
+- With Docker, the Island advertises `container-digest`: it pulls a pinned container digest by digest, so the Coordinator may send it one. A digest the Island already holds is reused without asking the registry
 
 ### Changed
 - The model cache counts every file of a model against its size limit (after a restart too), and makes room for each file before downloading it rather than only for files already cached
@@ -16,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A model file in a Hugging Face repo subdirectory (`hf://repo:dir/file.gguf`) is saved under its base name; previously its download failed
 - A model file name that could reach outside the model cache (empty, a `..` component, a `\` or `:`) is refused before anything is downloaded, and a direct URL's query string is no longer part of the saved file name
 - The update notice also counts split-model Cargos (`-split` tags) that the update would let this Island run
+- `[signing] enabled` now defaults to true when the section is missing. `require_signature = true` makes every container Job need a valid signature, not only the ones the Coordinator marks; such an Island no longer advertises plain `container`, so it is only sent signed container Cargos
+- When the Coordinator pins a container image digest, the Island pulls and runs that digest instead of the tag, so a tag that moved no longer fails the digest check. The pinned digest replaces any tag or digest in the image name, and a registry port (`localhost:5000/...`) is kept
 
 ### Fixed
 - Islands with 24 GB or more of video memory preload Qwen3.8-27B instead of Qwen3.5-27B, which left the catalog in December 2026, so the preloaded file now serves Jobs
