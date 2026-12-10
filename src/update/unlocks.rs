@@ -50,8 +50,17 @@ pub fn unlocked_cargos(
             let Some(runtime) = c.required_runtime.as_deref() else {
                 return false;
             };
-            let Some((family, _)) = runtime.rsplit_once('-') else {
-                return false;
+            // A split model needs the "-split" form of its tag
+            // ("llmcpp-split", "llmcpp-2611-split"); an update that adds the
+            // llama.cpp generation adds that form too.
+            let (base, split) = match runtime.strip_suffix("-split") {
+                Some(base) => (base, true),
+                None => (runtime, false),
+            };
+            let family = match base.rsplit_once('-') {
+                Some((family, _)) => family,
+                None if split => base,
+                None => return false,
             };
             !has(runtime) && has(family) && c.required_ram_mb.unwrap_or(0) <= ram_mb
         })
@@ -158,9 +167,20 @@ mod tests {
         let catalog = vec![
             cargo("Split", Some(8_000), Some("llmcpp-split")),
             cargo("Split 2604", Some(8_000), Some("llmcpp-2604-split")),
+            cargo("Split 2611", Some(8_000), Some("llmcpp-2611-split")),
+            cargo("Split exo", Some(8_000), Some("exo-2611-split")),
         ];
-        let unlocked = unlocked_cargos(catalog, &advertised(), 32_000);
-        assert_eq!(names(&unlocked), ["Split", "Split 2604"]);
+        let unlocked = unlocked_cargos(catalog.clone(), &advertised(), 32_000);
+        assert_eq!(names(&unlocked), ["Split", "Split 2604", "Split 2611"]);
+
+        // An Island that loads split models but not the newer generation
+        let split_2604: Vec<String> =
+            ["llmcpp", "llmcpp-2604", "llmcpp-split", "llmcpp-2604-split"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        let unlocked = unlocked_cargos(catalog, &split_2604, 32_000);
+        assert_eq!(names(&unlocked), ["Split 2611"]);
     }
 
     #[test]

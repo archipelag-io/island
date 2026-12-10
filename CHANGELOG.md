@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The model cache counts every file of a model against its size limit (after a restart too), and makes room for each file before downloading it rather than only for files already cached
 - A model file already on disk that matches its pinned hash is reused instead of downloaded again, so an interrupted split download resumes at the first missing shard
 - A model file in a Hugging Face repo subdirectory (`hf://repo:dir/file.gguf`) is saved under its base name; previously its download failed
+- A model file name that could reach outside the model cache (empty, a `..` component, a `\` or `:`) is refused before anything is downloaded, and a direct URL's query string is no longer part of the saved file name
+- The update notice also counts split-model Cargos (`-split` tags) that the update would let this Island run
 
 ### Fixed
 - Islands with 24 GB or more of video memory preload Qwen3.8-27B instead of Qwen3.5-27B, which left the catalog in December 2026, so the preloaded file now serves Jobs

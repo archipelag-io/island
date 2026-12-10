@@ -472,8 +472,10 @@ async fn resolve_uri(uri: &str, hf_token: Option<&str>) -> Result<ResolvedUri> {
     if let Some(hf_ref) = uri.strip_prefix("hf://") {
         resolve_huggingface(hf_ref, hf_token).await
     } else {
-        // Direct URL
-        let filename = uri.rsplit('/').next().unwrap_or("model.bin").to_string();
+        // Direct URL: the file name is the last path segment, without any
+        // query string or fragment
+        let path = uri.split(['?', '#']).next().unwrap_or(uri);
+        let filename = path.rsplit('/').next().unwrap_or("model.bin").to_string();
         Ok(ResolvedUri {
             url: uri.to_string(),
             display_name: filename.clone(),
@@ -710,6 +712,7 @@ fn expected_hashes(expected: Option<&str>, count: usize) -> Result<Vec<Option<St
 /// Files are stored under their base name, so a file in a repo subdirectory
 /// lands directly in the model's cache directory.
 fn model_parts(resolved: &ResolvedUri, expected_hash: Option<&str>) -> Result<Vec<ModelPart>> {
+    check_file_name(&resolved.filename)?;
     let filename = resolved
         .filename
         .rsplit('/')
@@ -752,6 +755,22 @@ fn model_parts(resolved: &ResolvedUri, expected_hash: Option<&str>) -> Result<Ve
             }
         })
         .collect())
+}
+
+/// Refuses a model file name that could land outside the model's cache
+/// directory: empty, a `.` or `..` component, or a `\` or `:` (a Windows
+/// path separator or drive). `/` separates repo subdirectories, which are
+/// dropped when the file is saved.
+fn check_file_name(name: &str) -> Result<()> {
+    let bad = name.is_empty()
+        || name.contains(['\\', ':'])
+        || name
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..");
+    if bad {
+        anyhow::bail!("Unsafe model file name: {:?}", name);
+    }
+    Ok(())
 }
 
 /// Whether the model at `path` is complete on disk: the file itself and, for
@@ -1125,8 +1144,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_split_model_downloads_every_shard_with_its_own_hash() {
+    #[tokio::test]
+    async fn a_split_model_downloads_every_shard_with_its_own_hash() {
         let r = resolved(
             "https://huggingface.co/o/r/resolve/main/Q2/M-00001-of-00003.gguf",
             "Q2/M-00001-of-00003.gguf",
@@ -1153,12 +1172,14 @@ mod tests {
         assert_eq!(parts.len(), 3);
         assert!(parts.iter().all(|p| p.hash.is_none()));
 
-        // A query string stays on every shard's URL
-        let q = resolved(
-            "https://x/M-00001-of-00002.gguf?download=1",
-            "M-00001-of-00002.gguf",
-        );
+        // A direct URL's query string is not part of the file name, and stays
+        // on every shard's URL
+        let q = resolve_uri("https://x/M-00001-of-00002.gguf?download=1", None)
+            .await
+            .unwrap();
+        assert_eq!(q.filename, "M-00001-of-00002.gguf");
         let parts = model_parts(&q, None).unwrap();
+        assert_eq!(parts[1].filename, "M-00002-of-00002.gguf");
         assert_eq!(parts[1].url, "https://x/M-00002-of-00002.gguf?download=1");
     }
 
@@ -1173,6 +1194,36 @@ mod tests {
         let second = resolved("https://x/M-00002-of-00003.gguf", "M-00002-of-00003.gguf");
         let err = model_parts(&second, None).unwrap_err().to_string();
         assert!(err.contains("first shard"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unsafe_file_names_are_refused_before_download() {
+        for name in [
+            "",
+            "..\\x.gguf",
+            "C:\\x.gguf",
+            "C:x.gguf",
+            "../x.gguf",
+            "sub/../../x.gguf",
+            "./x.gguf",
+            "sub//x.gguf",
+            "sub/",
+            "..\\M-00001-of-00002.gguf",
+        ] {
+            assert!(
+                model_parts(&resolved("https://x/y", name), None).is_err(),
+                "{name:?}"
+            );
+        }
+        // Through an hf:// URI, before any request is made
+        let dir = tempfile::tempdir().unwrap();
+        let cache = test_cache(&dir);
+        let err = cache
+            .download_model("hf://o/r:..\\..\\x.gguf", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Unsafe"), "{err}");
+        assert!(model_parts(&resolved("https://x/y", "dir/sub/m.gguf"), None).is_ok());
     }
 
     #[test]
