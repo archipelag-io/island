@@ -10,11 +10,10 @@
 //! | Tier   | RAM      | GPU           | Starter models                              |
 //! |--------|----------|---------------|---------------------------------------------|
 //! | Tiny   | ≤2 GB    | —             | WASM only, no model preloads                |
-//! | Small  | 2–8 GB   | —             | qwen3.5-0.8b (GGUF)                        |
+//! | Small  | 2–8 GB   | —             | tinyllama-1.1b (GGUF)                       |
 //! | Medium | 8–16 GB  | —             | + mistral-7b, sentiment, embeddings (ONNX)  |
 //! | GPU    | 8+ GB    | ≤8 GB VRAM    | + whisper, detect (ONNX)                    |
-//! | Large  | 16+ GB   | 12+ GB VRAM   | + stable-diffusion, flux1-schnell           |
-//! | XL     | 24+ GB   | 24+ GB VRAM   | + large GGUF, video gen                     |
+//! | XL     | 24+ GB   | 24+ GB VRAM   | + qwen3.8-27b (GGUF)                        |
 
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -145,8 +144,9 @@ pub fn select_starter_models(
     if vram >= 24000 {
         #[cfg(feature = "gguf")]
         models.push(PreloadEntry {
-            uri: "hf://unsloth/Qwen3.5-27B-GGUF".into(),
-            name: "Qwen3.5-27B (GGUF)".into(),
+            // Must match the Cargo's model_url exactly, or Jobs miss the cache.
+            uri: "hf://bartowski/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_K_M.gguf".into(),
+            name: "Qwen3.8-27B (GGUF, 17GB)".into(),
             min_ram_mb: 24000,
             min_vram_mb: 18000,
             runtime: "llmcpp",
