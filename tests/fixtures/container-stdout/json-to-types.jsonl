@@ -1,0 +1,2 @@
+{"type": "result", "definition": "interface Person {\n  name: string;\n  tags: string[];\n  n: number;\n  ok: boolean;\n}", "language": "typescript", "name": "Person"}
+{"type": "done"}

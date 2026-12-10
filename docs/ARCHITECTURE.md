@@ -111,6 +111,28 @@ network_disabled = true
 {"type": "done", "usage": {"completion_tokens": 42}}
 ```
 
+Most container Cargos (image, document, audio and video tools) report one
+result object instead of tokens, and errors with `message` or `error`:
+
+```json
+{"type": "result", "image": "<base64>", "width": 16, "height": 12, "format": "png"}
+{"type": "error", "error": "No image provided"}
+```
+
+- `result`: the Island publishes the whole object, unchanged, on
+  `host.{id}.result` as `{"job_id", "seq", "result": {...}}`. A result larger
+  than the server's NATS `max_payload` is sent as parts
+  `{"job_id", "seq", "part", "parts", "data"}`, where `data` is a piece of the
+  object's JSON text; the Coordinator joins parts `0..parts` and parses them.
+  A result over 32 MB fails the Job ("Result too large").
+- `error`: fails the Job with that text, even when the container exits 0.
+  An error line on stderr explains a crash.
+- A line with a `type` the Island does not know is logged and forwarded like
+  a result. Lines that are not JSON objects with a `type` are logged and skipped.
+
+The Island advertises `container-result` when it can do this, so the
+Coordinator only sends Cargos that report results to Islands that deliver them.
+
 ## Job Flow
 
 1. Coordinator publishes to `host.{id}.jobs`
