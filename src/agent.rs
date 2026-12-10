@@ -17,7 +17,7 @@ use crate::nats::{
 use crate::security::registry::RegistryAllowlist;
 use crate::security::signing::SignatureVerifier;
 use crate::state::StateManager;
-use crate::update::UpdateChecker;
+use crate::update::{unlocks, UpdateChecker};
 use crate::wasm::{WasmConfig, WasmExecutor, WasmOutput};
 use anyhow::{Context, Result};
 use bollard::Docker;
@@ -507,6 +507,24 @@ impl Agent {
                                     checker.current_version(),
                                     crate::update::UPDATE_COMMAND,
                                 );
+                                // Name the catalog models the update would add, without
+                                // holding up the notice or the loop; skipped on any error.
+                                let api_url = crate::credentials::api_url_for(
+                                    self.config.coordinator.api_url.as_deref(),
+                                    &self.config.coordinator.nats_url,
+                                )
+                                .unwrap_or_else(|| unlocks::DEFAULT_API_URL.to_string());
+                                let advertised = self
+                                    .compute_performance_estimates(&capabilities)
+                                    .supported_runtimes;
+                                let ram_mb = capabilities.ram_mb;
+                                tokio::spawn(async move {
+                                    let line =
+                                        unlocks::fetch_unlocks_line(&api_url, &advertised, ram_mb);
+                                    if let Some(line) = line.await {
+                                        warn!("{}", line);
+                                    }
+                                });
                             }
                             Ok(None) => {} // No update or rate-limited
                             Err(e) => debug!(error = %e, "Update check failed"),

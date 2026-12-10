@@ -20,6 +20,7 @@
 
 mod download;
 mod restart;
+pub mod unlocks;
 mod verify;
 
 pub use verify::VerifyError;
