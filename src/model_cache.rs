@@ -8,6 +8,15 @@
 //! - `hf://repo_id` — resolves to HuggingFace Hub, auto-discovers model file
 //! - `hf://repo_id:filename` — resolves to a specific file in the HF repo
 //! - `https://...` — direct download URL
+//!
+//! ## Split GGUFs
+//!
+//! llama.cpp can split one model across several files named
+//! `<name>-00001-of-0000N.gguf`. A Cargo names the first shard; the cache
+//! downloads every shard into the same directory under its standard name,
+//! where llama.cpp finds them when given the first. The expected hash is then
+//! a comma-separated list with one `sha256:` per shard, in shard order, so
+//! every file is checked against the hash the Coordinator pinned.
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -93,8 +102,7 @@ impl ModelCache {
                 let path = entry.path();
                 if path.is_dir() {
                     if let Ok(metadata) = std::fs::metadata(&path) {
-                        if let Some(model_file) = find_model_file(&path) {
-                            let size = std::fs::metadata(&model_file).map(|m| m.len()).unwrap_or(0);
+                        if let Some((model_file, size)) = scan_model_dir(&path) {
                             let key = path
                                 .file_name()
                                 .unwrap_or_default()
@@ -131,17 +139,26 @@ impl ModelCache {
     /// evicting for them would download the same models over and over.
     pub async fn preload_if_room(&self, uri: &str, expected_hash: Option<&str>) -> Result<Preload> {
         let resolved = resolve_uri(uri, self.hf_token.as_deref()).await?;
+        let parts = model_parts(&resolved, expected_hash)?;
         let cache_key = url_to_cache_key(&resolved.url);
         {
             let entries = self.entries.read().await;
-            if entries.get(&cache_key).is_some_and(|e| e.path.exists()) {
+            if entries
+                .get(&cache_key)
+                .is_some_and(|e| model_files_present(&e.path))
+            {
                 return Ok(Preload::Cached);
             }
         }
 
-        let Some(size) = remote_size(&resolved.url, self.hf_token.as_deref()).await else {
-            return Ok(Preload::UnknownSize);
-        };
+        // A split model fits only if all of its shards do
+        let mut size = 0;
+        for part in &parts {
+            let Some(part_size) = remote_size(&part.url, self.hf_token.as_deref()).await else {
+                return Ok(Preload::UnknownSize);
+            };
+            size += part_size;
+        }
         let free = self.free_bytes().await;
         if size > free {
             return Ok(Preload::NoRoom { needed: size, free });
@@ -166,16 +183,17 @@ impl ModelCache {
     /// Download a model if not cached, verify hash, return local path.
     ///
     /// Accepts either a direct URL (`https://...`) or a HuggingFace URI
-    /// (`hf://repo_id` or `hf://repo_id:filename`).
+    /// (`hf://repo_id` or `hf://repo_id:filename`). For a split GGUF the URI
+    /// names the first shard, `expected_hash` lists one hash per shard, and
+    /// the returned path is the first shard's, with the others beside it.
     pub async fn download_model(&self, uri: &str, expected_hash: Option<&str>) -> Result<PathBuf> {
         let resolved = resolve_uri(uri, self.hf_token.as_deref()).await?;
-        let download_url = &resolved.url;
+        let parts = model_parts(&resolved, expected_hash)?;
         let display_name = &resolved.display_name;
 
-        let cache_key = url_to_cache_key(download_url);
+        let cache_key = url_to_cache_key(&resolved.url);
         let model_dir = self.cache_dir.join(&cache_key);
-        let filename = &resolved.filename;
-        let model_path = model_dir.join(filename);
+        let model_path = model_dir.join(&parts[0].filename);
 
         // Wait for any download of this model already in progress
         let lock = download_lock(&cache_key);
@@ -185,43 +203,78 @@ impl ModelCache {
         {
             let mut entries = self.entries.write().await;
             if let Some(entry) = entries.get_mut(&cache_key) {
-                if entry.path.exists() {
+                if model_files_present(&entry.path) {
                     entry.last_used = SystemTime::now();
                     let _ = filetime::set_file_mtime(&model_dir, filetime::FileTime::now());
                     info!("Model cache hit: {}", display_name);
                     return Ok(entry.path.clone());
                 }
             }
-
-            // Finished by a download that held the lock before us
-            if let Ok(meta) = std::fs::metadata(&model_path) {
-                if meta.is_file() && expected_hash.is_none_or(|h| h.is_empty()) {
-                    info!("Model cache hit (just downloaded): {}", display_name);
-                    entries.insert(
-                        cache_key.clone(),
-                        CachedModel {
-                            path: model_path.clone(),
-                            size_bytes: meta.len(),
-                            last_used: SystemTime::now(),
-                            url: uri.to_string(),
-                        },
-                    );
-                    return Ok(model_path);
-                }
-            }
+            // Incomplete (a split download cut short): forget it, so eviction
+            // cannot delete the directory being filled
+            entries.remove(&cache_key);
         }
-
-        info!("Downloading model: {} ({})", display_name, download_url);
-
-        // Ensure we have space
-        self.evict_if_needed(0).await?;
 
         std::fs::create_dir_all(&model_dir)
             .with_context(|| format!("Failed to create model dir: {}", model_dir.display()))?;
 
+        // Fetch each file not already on disk. A file a download before us
+        // finished (or an interrupted split download left) is kept when it
+        // matches its hash, so a retry fetches only the missing shards.
+        let mut total: u64 = 0;
+        for (i, part) in parts.iter().enumerate() {
+            let label = if parts.len() > 1 {
+                format!("{} (shard {}/{})", display_name, i + 1, parts.len())
+            } else {
+                display_name.clone()
+            };
+            let path = model_dir.join(&part.filename);
+            if let Some(size) = reuse_existing(&path, part.hash.as_deref()).await? {
+                info!("Model file already on disk: {}", label);
+                total += size;
+                continue;
+            }
+            total += self.fetch_part(part, &path, total, &label).await?;
+        }
+
+        // Register in cache
+        {
+            let mut entries = self.entries.write().await;
+            entries.insert(
+                cache_key,
+                CachedModel {
+                    path: model_path.clone(),
+                    size_bytes: total,
+                    last_used: SystemTime::now(),
+                    url: uri.to_string(),
+                },
+            );
+        }
+
+        Ok(model_path)
+    }
+
+    /// Download one model file to `path`, checking its hash. `already` is
+    /// what this model has on disk so far, so eviction makes room for all of
+    /// it. Returns the file's size.
+    async fn fetch_part(
+        &self,
+        part: &ModelPart,
+        path: &Path,
+        already: u64,
+        label: &str,
+    ) -> Result<u64> {
+        let download_url = &part.url;
+        info!("Downloading model: {} ({})", label, download_url);
+
+        let model_dir = path.parent().context("model file has no directory")?;
         // A unique temp name, so an interrupted or overlapping download can
         // never truncate another one's file
-        let tmp_path = model_dir.join(format!("{}.{:016x}.tmp", filename, rand::random::<u64>()));
+        let tmp_path = model_dir.join(format!(
+            "{}.{:016x}.tmp",
+            part.filename,
+            rand::random::<u64>()
+        ));
 
         // Streaming download (with optional HF auth for gated models)
         let client = reqwest::Client::new();
@@ -247,6 +300,10 @@ impl ModelCache {
             info!("Model size: {:.1} MB", size as f64 / 1_048_576.0);
         }
 
+        // Ensure we have space for this file and the ones before it
+        self.evict_if_needed(already + total_size.unwrap_or(0))
+            .await?;
+
         let mut file = tokio::fs::File::create(&tmp_path)
             .await
             .with_context(|| format!("Failed to create temp file: {}", tmp_path.display()))?;
@@ -257,7 +314,13 @@ impl ModelCache {
 
         use futures_util::StreamExt;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("Error reading download stream")?;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(anyhow::Error::new(e).context("Error reading download stream"));
+                }
+            };
             file.write_all(&chunk).await?;
             hasher.update(&chunk);
             downloaded += chunk.len() as u64;
@@ -278,13 +341,12 @@ impl ModelCache {
 
         // Verify hash if provided
         let computed_hash = format!("sha256:{}", hex::encode(hasher.finalize()));
-        if let Some(expected) = expected_hash {
-            if !expected.is_empty() && expected != "sha256:placeholder" && computed_hash != expected
-            {
+        if let Some(expected) = part.hash.as_deref() {
+            if computed_hash != expected {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
                 anyhow::bail!(
                     "Model hash mismatch for {}: expected {}, got {}",
-                    display_name,
+                    label,
                     expected,
                     computed_hash
                 );
@@ -292,37 +354,20 @@ impl ModelCache {
         }
 
         // Rename tmp to final
-        tokio::fs::rename(&tmp_path, &model_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to rename {} to {}",
-                    tmp_path.display(),
-                    model_path.display()
-                )
-            })?;
+        tokio::fs::rename(&tmp_path, path).await.with_context(|| {
+            format!(
+                "Failed to rename {} to {}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
 
         info!(
             "Model downloaded: {} ({:.1} MB)",
-            display_name,
+            label,
             downloaded as f64 / 1_048_576.0
         );
-
-        // Register in cache
-        {
-            let mut entries = self.entries.write().await;
-            entries.insert(
-                cache_key,
-                CachedModel {
-                    path: model_path.clone(),
-                    size_bytes: downloaded,
-                    last_used: SystemTime::now(),
-                    url: uri.to_string(),
-                },
-            );
-        }
-
-        Ok(model_path)
+        Ok(downloaded)
     }
 
     /// Evict least-recently-used models until we're under the size limit
@@ -427,8 +472,10 @@ async fn resolve_uri(uri: &str, hf_token: Option<&str>) -> Result<ResolvedUri> {
     if let Some(hf_ref) = uri.strip_prefix("hf://") {
         resolve_huggingface(hf_ref, hf_token).await
     } else {
-        // Direct URL
-        let filename = uri.rsplit('/').next().unwrap_or("model.bin").to_string();
+        // Direct URL: the file name is the last path segment, without any
+        // query string or fragment
+        let path = uri.split(['?', '#']).next().unwrap_or(uri);
+        let filename = path.rsplit('/').next().unwrap_or("model.bin").to_string();
         Ok(ResolvedUri {
             url: uri.to_string(),
             display_name: filename.clone(),
@@ -596,18 +643,202 @@ fn url_to_cache_key(url: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Find a model file inside a cache directory
-#[allow(dead_code)]
-fn find_model_file(dir: &Path) -> Option<PathBuf> {
-    if let Ok(read_dir) = std::fs::read_dir(dir) {
-        for entry in read_dir.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().is_none_or(|e| e != "tmp") {
-                return Some(path);
-            }
-        }
+/// One file of a model: where to fetch it, what to call it on disk, and the
+/// hash it must have (`None` when the Cargo pins none).
+#[derive(Debug, PartialEq, Eq)]
+struct ModelPart {
+    url: String,
+    filename: String,
+    hash: Option<String>,
+}
+
+/// Shard numbering of a split GGUF, read from a file name in llama.cpp's
+/// `<prefix>-00001-of-00003.gguf` form.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SplitName<'a> {
+    pub prefix: &'a str,
+    pub index: u32,
+    pub count: u32,
+}
+
+/// The shard numbering in `filename`, if it names one shard of a split GGUF.
+pub(crate) fn split_name(filename: &str) -> Option<SplitName<'_>> {
+    let stem = filename.strip_suffix(".gguf")?;
+    // "-00001-of-00003": 15 ASCII bytes at the end
+    let tail_start = stem.len().checked_sub(15)?;
+    let (prefix, tail) = (stem.get(..tail_start)?, stem.get(tail_start..)?);
+    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
+    let index = tail.strip_prefix('-')?.get(..5).filter(|s| digits(s))?;
+    let count = tail.get(6..)?.strip_prefix("-of-")?;
+    if prefix.is_empty() || !digits(count) {
+        return None;
     }
-    None
+    let (index, count) = (index.parse::<u32>().ok()?, count.parse::<u32>().ok()?);
+    (index >= 1 && index <= count).then_some(SplitName {
+        prefix,
+        index,
+        count,
+    })
+}
+
+/// File name of shard `index` (1-based) of `count`, as llama.cpp looks for it.
+pub(crate) fn shard_filename(prefix: &str, index: u32, count: u32) -> String {
+    format!("{prefix}-{index:05}-of-{count:05}.gguf")
+}
+
+/// The expected hash of each of `count` files. No hash (or the old
+/// placeholder) leaves every file unchecked; otherwise there must be exactly
+/// one `sha256:` per file, comma-separated, in shard order.
+fn expected_hashes(expected: Option<&str>, count: usize) -> Result<Vec<Option<String>>> {
+    let expected = expected.map(str::trim).unwrap_or("");
+    if expected.is_empty() || expected == "sha256:placeholder" {
+        return Ok(vec![None; count]);
+    }
+    let hashes: Vec<Option<String>> = expected
+        .split(',')
+        .map(|h| Some(h.trim().to_string()))
+        .collect();
+    if hashes.len() != count || hashes.iter().flatten().any(|h| h.is_empty()) {
+        anyhow::bail!(
+            "Model has {} file(s) but the Cargo pins {} hash(es)",
+            count,
+            hashes.len()
+        );
+    }
+    Ok(hashes)
+}
+
+/// The files to download for `resolved`: one, or every shard of a split GGUF.
+/// Files are stored under their base name, so a file in a repo subdirectory
+/// lands directly in the model's cache directory.
+fn model_parts(resolved: &ResolvedUri, expected_hash: Option<&str>) -> Result<Vec<ModelPart>> {
+    check_file_name(&resolved.filename)?;
+    let filename = resolved
+        .filename
+        .rsplit('/')
+        .next()
+        .unwrap_or(&resolved.filename);
+
+    let Some(split) = split_name(filename) else {
+        let hash = expected_hashes(expected_hash, 1)?.remove(0);
+        return Ok(vec![ModelPart {
+            url: resolved.url.clone(),
+            filename: filename.to_string(),
+            hash,
+        }]);
+    };
+
+    if split.index != 1 {
+        anyhow::bail!(
+            "{} is shard {} of {} of a split model; the Cargo must name the first shard",
+            resolved.display_name,
+            split.index,
+            split.count
+        );
+    }
+    let (path, query) = match resolved.url.split_once('?') {
+        Some((path, query)) => (path, format!("?{query}")),
+        None => (resolved.url.as_str(), String::new()),
+    };
+    let base = path
+        .strip_suffix(filename)
+        .with_context(|| format!("URL {} does not end in {}", resolved.url, filename))?;
+    let hashes = expected_hashes(expected_hash, split.count as usize)?;
+    Ok((1..=split.count)
+        .zip(hashes)
+        .map(|(i, hash)| {
+            let name = shard_filename(split.prefix, i, split.count);
+            ModelPart {
+                url: format!("{base}{name}{query}"),
+                filename: name,
+                hash,
+            }
+        })
+        .collect())
+}
+
+/// Refuses a model file name that could land outside the model's cache
+/// directory: empty, a `.` or `..` component, or a `\` or `:` (a Windows
+/// path separator or drive). `/` separates repo subdirectories, which are
+/// dropped when the file is saved.
+fn check_file_name(name: &str) -> Result<()> {
+    let bad = name.is_empty()
+        || name.contains(['\\', ':'])
+        || name
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..");
+    if bad {
+        anyhow::bail!("Unsafe model file name: {:?}", name);
+    }
+    Ok(())
+}
+
+/// Whether the model at `path` is complete on disk: the file itself and, for
+/// the first shard of a split GGUF, every other shard beside it.
+fn model_files_present(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    match (split_name(name), path.parent()) {
+        (Some(split), Some(dir)) => (1..=split.count).all(|i| {
+            dir.join(shard_filename(split.prefix, i, split.count))
+                .is_file()
+        }),
+        _ => path.is_file(),
+    }
+}
+
+/// Size of the file at `path` if it can be used as is: present, and matching
+/// `hash` when one is given. A file that does not match is removed.
+async fn reuse_existing(path: &Path, hash: Option<&str>) -> Result<Option<u64>> {
+    let Ok(meta) = tokio::fs::metadata(path).await else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let Some(expected) = hash else {
+        return Ok(Some(meta.len()));
+    };
+    let owned = path.to_path_buf();
+    let computed = tokio::task::spawn_blocking(move || sha256_file(&owned)).await??;
+    if computed == expected {
+        Ok(Some(meta.len()))
+    } else {
+        let _ = tokio::fs::remove_file(path).await;
+        Ok(None)
+    }
+}
+
+/// `sha256:<hex>` of a file's contents
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+/// The model file in a cache directory and the size of everything in it.
+/// For a split GGUF that is the first shard and all shards together.
+fn scan_model_dir(dir: &Path) -> Option<(PathBuf, u64)> {
+    let files: Vec<(PathBuf, u64)> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let meta = entry.metadata().ok()?;
+            (meta.is_file() && path.extension().is_none_or(|e| e != "tmp"))
+                .then_some((path, meta.len()))
+        })
+        .collect();
+    let first_shard = files.iter().find(|(path, _)| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(split_name)
+            .is_some_and(|s| s.index == 1)
+    });
+    let model = first_shard.or(files.first())?.0.clone();
+    Some((model, files.iter().map(|(_, size)| size).sum()))
 }
 
 #[cfg(test)]
@@ -868,5 +1099,359 @@ mod tests {
             cache.preload_if_room(&url, None).await.unwrap(),
             Preload::UnknownSize
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Split GGUFs
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn split_name_reads_llama_cpp_shard_names() {
+        assert_eq!(
+            split_name("Kimi-K3-UD-Q2_K_XL-00001-of-00018.gguf"),
+            Some(SplitName {
+                prefix: "Kimi-K3-UD-Q2_K_XL",
+                index: 1,
+                count: 18
+            })
+        );
+        assert_eq!(
+            split_name("m-00003-of-00003.gguf").map(|s| (s.index, s.count)),
+            Some((3, 3))
+        );
+        for not_split in [
+            "mistral-7b.Q4_K_M.gguf",
+            "-00001-of-00003.gguf",  // no prefix
+            "m-00004-of-00003.gguf", // index past count
+            "m-00000-of-00003.gguf", // shards count from 1
+            "m-0001-of-00003.gguf",  // four digits
+            "m-00001-of-00003.safetensors",
+            "m-00001_of-00003.gguf",
+            "m-0000a-of-00003.gguf",
+            "m-00001-of-0000\u{e9}.gguf", // multibyte, no panic
+            "",
+        ] {
+            assert_eq!(split_name(not_split), None, "{not_split}");
+        }
+        assert_eq!(shard_filename("M-Q4", 2, 12), "M-Q4-00002-of-00012.gguf");
+    }
+
+    fn resolved(url: &str, filename: &str) -> ResolvedUri {
+        ResolvedUri {
+            url: url.to_string(),
+            display_name: filename.to_string(),
+            filename: filename.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_split_model_downloads_every_shard_with_its_own_hash() {
+        let r = resolved(
+            "https://huggingface.co/o/r/resolve/main/Q2/M-00001-of-00003.gguf",
+            "Q2/M-00001-of-00003.gguf",
+        );
+        let parts = model_parts(&r, Some("sha256:a, sha256:b,sha256:c")).unwrap();
+        assert_eq!(
+            parts,
+            ["a", "b", "c"]
+                .iter()
+                .enumerate()
+                .map(|(i, h)| ModelPart {
+                    url: format!(
+                        "https://huggingface.co/o/r/resolve/main/Q2/M-0000{}-of-00003.gguf",
+                        i + 1
+                    ),
+                    filename: format!("M-0000{}-of-00003.gguf", i + 1),
+                    hash: Some(format!("sha256:{h}")),
+                })
+                .collect::<Vec<_>>()
+        );
+
+        // Unpinned: every shard, none checked
+        let parts = model_parts(&r, None).unwrap();
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|p| p.hash.is_none()));
+
+        // A direct URL's query string is not part of the file name, and stays
+        // on every shard's URL
+        let q = resolve_uri("https://x/M-00001-of-00002.gguf?download=1", None)
+            .await
+            .unwrap();
+        assert_eq!(q.filename, "M-00001-of-00002.gguf");
+        let parts = model_parts(&q, None).unwrap();
+        assert_eq!(parts[1].filename, "M-00002-of-00002.gguf");
+        assert_eq!(parts[1].url, "https://x/M-00002-of-00002.gguf?download=1");
+    }
+
+    #[test]
+    fn a_split_model_needs_one_hash_per_shard_and_its_first_shard() {
+        let r = resolved("https://x/M-00001-of-00003.gguf", "M-00001-of-00003.gguf");
+        // One hash cannot vouch for three files
+        assert!(model_parts(&r, Some("sha256:a")).is_err());
+        assert!(model_parts(&r, Some("sha256:a,sha256:b,sha256:c,sha256:d")).is_err());
+        assert!(model_parts(&r, Some("sha256:a,,sha256:c")).is_err());
+
+        let second = resolved("https://x/M-00002-of-00003.gguf", "M-00002-of-00003.gguf");
+        let err = model_parts(&second, None).unwrap_err().to_string();
+        assert!(err.contains("first shard"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unsafe_file_names_are_refused_before_download() {
+        for name in [
+            "",
+            "..\\x.gguf",
+            "C:\\x.gguf",
+            "C:x.gguf",
+            "../x.gguf",
+            "sub/../../x.gguf",
+            "./x.gguf",
+            "sub//x.gguf",
+            "sub/",
+            "..\\M-00001-of-00002.gguf",
+        ] {
+            assert!(
+                model_parts(&resolved("https://x/y", name), None).is_err(),
+                "{name:?}"
+            );
+        }
+        // Through an hf:// URI, before any request is made
+        let dir = tempfile::tempdir().unwrap();
+        let cache = test_cache(&dir);
+        let err = cache
+            .download_model("hf://o/r:..\\..\\x.gguf", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Unsafe"), "{err}");
+        assert!(model_parts(&resolved("https://x/y", "dir/sub/m.gguf"), None).is_ok());
+    }
+
+    #[test]
+    fn a_single_file_keeps_its_one_hash_and_base_name() {
+        let r = resolved(
+            "https://huggingface.co/o/r/resolve/main/sub/m.Q4_K_M.gguf",
+            "sub/m.Q4_K_M.gguf",
+        );
+        let parts = model_parts(&r, Some("sha256:a")).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].filename, "m.Q4_K_M.gguf");
+        assert_eq!(parts[0].hash.as_deref(), Some("sha256:a"));
+        assert_eq!(
+            model_parts(&r, Some("sha256:placeholder")).unwrap()[0].hash,
+            None
+        );
+        assert!(model_parts(&r, Some("sha256:a,sha256:b")).is_err());
+    }
+
+    /// Serves a set of files by path (GET and HEAD), counting GETs per path.
+    async fn files_server(
+        files: Vec<(&'static str, Vec<u8>)>,
+    ) -> (String, Arc<Mutex<HashMap<String, usize>>>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let files: Arc<HashMap<String, Vec<u8>>> = Arc::new(
+            files
+                .into_iter()
+                .map(|(p, b)| (format!("/{p}"), b))
+                .collect(),
+        );
+        let gets = Arc::new(Mutex::new(HashMap::new()));
+        let counter = gets.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (files, counter) = (files.clone(), counter.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let mut words = request.split_whitespace();
+                    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                    let Some(body) = files.get(path) else {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    if method == "GET" {
+                        *counter.lock().unwrap().entry(path.to_string()).or_default() += 1;
+                        let _ = socket.write_all(body).await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), gets)
+    }
+
+    fn sha(body: &[u8]) -> String {
+        format!("sha256:{}", hex::encode(Sha256::digest(body)))
+    }
+
+    fn shards() -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            ("q/M-00001-of-00003.gguf", vec![1u8; 300]),
+            ("q/M-00002-of-00003.gguf", vec![2u8; 200]),
+            ("q/M-00003-of-00003.gguf", vec![3u8; 100]),
+        ]
+    }
+
+    fn hashes(files: &[(&str, Vec<u8>)]) -> String {
+        files
+            .iter()
+            .map(|(_, b)| sha(b))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[tokio::test]
+    async fn downloads_verifies_and_accounts_for_every_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = test_cache(&dir);
+        let files = shards();
+        let (base, gets) = files_server(files.clone()).await;
+        let url = format!("{base}/q/M-00001-of-00003.gguf");
+
+        let path = cache
+            .download_model(&url, Some(&hashes(&files)))
+            .await
+            .unwrap();
+        assert!(path.ends_with("M-00001-of-00003.gguf"));
+        for (name, body) in &files {
+            let local = path
+                .parent()
+                .unwrap()
+                .join(name.rsplit('/').next().unwrap());
+            assert_eq!(&std::fs::read(local).unwrap(), body);
+        }
+        // All three shards count against the cache
+        assert_eq!(cache.free_bytes().await, 1024 * 1024 * 1024 - 600);
+
+        // A second Job is a cache hit: nothing fetched again
+        assert_eq!(
+            cache
+                .download_model(&url, Some(&hashes(&files)))
+                .await
+                .unwrap(),
+            path
+        );
+        assert!(gets.lock().unwrap().values().all(|n| *n == 1));
+
+        // After a restart the directory is one model of all three shards
+        let restarted = test_cache(&dir);
+        restarted.init().await.unwrap();
+        assert_eq!(restarted.free_bytes().await, 1024 * 1024 * 1024 - 600);
+        assert_eq!(restarted.download_model(&url, None).await.unwrap(), path);
+        assert!(gets.lock().unwrap().values().all(|n| *n == 1));
+    }
+
+    #[tokio::test]
+    async fn a_bad_shard_fails_the_download_and_a_retry_keeps_the_good_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = test_cache(&dir);
+        let files = shards();
+        let (base, gets) = files_server(files.clone()).await;
+        let url = format!("{base}/q/M-00001-of-00003.gguf");
+
+        let mut wrong: Vec<String> = files.iter().map(|(_, b)| sha(b)).collect();
+        wrong[1] = sha(b"something else");
+        let err = cache
+            .download_model(&url, Some(&wrong.join(",")))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("shard 2/3"), "{err:#}");
+        // Not registered, and the bad shard is not kept
+        assert_eq!(cache.free_bytes().await, 1024 * 1024 * 1024);
+        let model_dir = dir.path().join(url_to_cache_key(&url));
+        assert!(!model_dir.join("M-00002-of-00003.gguf").exists());
+        assert!(!model_files_present(
+            &model_dir.join("M-00001-of-00003.gguf")
+        ));
+
+        // With the right hashes only the missing shards are fetched
+        cache
+            .download_model(&url, Some(&hashes(&files)))
+            .await
+            .unwrap();
+        let gets = gets.lock().unwrap();
+        assert_eq!(gets["/q/M-00001-of-00003.gguf"], 1);
+        assert_eq!(gets["/q/M-00002-of-00003.gguf"], 2);
+        assert_eq!(gets["/q/M-00003-of-00003.gguf"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_shard_on_disk_that_does_not_match_is_fetched_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = test_cache(&dir);
+        let files = shards();
+        let (base, gets) = files_server(files.clone()).await;
+        let url = format!("{base}/q/M-00001-of-00003.gguf");
+        let model_dir = dir.path().join(url_to_cache_key(&url));
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("M-00001-of-00003.gguf"), b"corrupt").unwrap();
+
+        // init registers the incomplete directory; the download repairs it
+        cache.init().await.unwrap();
+        cache
+            .download_model(&url, Some(&hashes(&files)))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(model_dir.join("M-00001-of-00003.gguf")).unwrap(),
+            files[0].1
+        );
+        assert_eq!(gets.lock().unwrap()["/q/M-00001-of-00003.gguf"], 1);
+        assert_eq!(cache.free_bytes().await, 1024 * 1024 * 1024 - 600);
+    }
+
+    #[tokio::test]
+    async fn preload_sizes_a_split_model_by_all_its_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ModelCache::new(&ModelCacheConfig {
+            max_cache_gb: 0,
+            cache_dir: Some(dir.path().to_string_lossy().to_string()),
+            hf_token: None,
+        })
+        .unwrap();
+        let (base, _gets) = files_server(shards()).await;
+        let url = format!("{base}/q/M-00001-of-00003.gguf");
+        assert_eq!(
+            cache.preload_if_room(&url, None).await.unwrap(),
+            Preload::NoRoom {
+                needed: 600,
+                free: 0
+            }
+        );
+
+        // A missing shard leaves the size unknown
+        let (base, _gets) = files_server(shards()[..2].to_vec()).await;
+        let url = format!("{base}/q/M-00001-of-00003.gguf");
+        assert_eq!(
+            cache.preload_if_room(&url, None).await.unwrap(),
+            Preload::UnknownSize
+        );
+    }
+
+    #[test]
+    fn scan_picks_the_first_shard_and_counts_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, size) in [
+            ("M-00002-of-00002.gguf", 20),
+            ("M-00001-of-00002.gguf", 10),
+            ("M-00002-of-00002.gguf.0123456789abcdef.tmp", 5),
+        ] {
+            std::fs::write(dir.path().join(name), vec![0u8; size]).unwrap();
+        }
+        let (path, size) = scan_model_dir(dir.path()).unwrap();
+        assert!(path.ends_with("M-00001-of-00002.gguf"));
+        assert_eq!(size, 30);
+        assert!(model_files_present(&path));
+        std::fs::remove_file(dir.path().join("M-00002-of-00002.gguf")).unwrap();
+        assert!(!model_files_present(&path));
     }
 }

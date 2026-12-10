@@ -20,6 +20,23 @@
 /// matches tags exactly, and a newer llama.cpp still loads the older models.
 pub(crate) const LLAMA_CPP_RUNTIMES: &[&str] = &["llmcpp-2604", "llmcpp-2611"];
 
+/// Suffix of the tags that say this Island loads split GGUFs (a model in
+/// several `-0000N-of-0000M.gguf` files). Older Islands download only the
+/// first file and fail the Job, so a split Cargo requires `llmcpp-split`, or
+/// `llmcpp-YYMM-split` when it also needs a llama.cpp generation; the
+/// Coordinator adds the suffix itself when a Cargo's model is split.
+pub(crate) const SPLIT_SUFFIX: &str = "-split";
+
+/// Every llama.cpp runtime tag this Island advertises: `llmcpp`, its
+/// generations, and the split-GGUF form of each.
+pub(crate) fn llama_cpp_runtime_tags() -> Vec<String> {
+    let base = std::iter::once("llmcpp").chain(LLAMA_CPP_RUNTIMES.iter().copied());
+    base.clone()
+        .map(str::to_string)
+        .chain(base.map(|tag| format!("{tag}{SPLIT_SUFFIX}")))
+        .collect()
+}
+
 use anyhow::{Context, Result};
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
@@ -812,6 +829,60 @@ mod tests {
                 Event::Delta(_) => None,
             })
             .collect()
+    }
+
+    /// Downloads a real split GGUF (three shards, about 26 MB) from Hugging
+    /// Face through the model cache, checking each shard's pinned hash, and
+    /// generates from it: llama.cpp finds shards 2 and 3 beside the first.
+    #[tokio::test]
+    #[ignore]
+    async fn split_model_downloads_and_generates() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::model_cache::ModelCache::new(&crate::config::ModelCacheConfig {
+            max_cache_gb: 1,
+            cache_dir: Some(dir.path().to_string_lossy().to_string()),
+            hf_token: None,
+        })
+        .unwrap();
+        let hashes = [
+            "sha256:8a3a74042ae05dda34985dff2d49adf2ee3f9d0fd73b03fa6cc4307c924e4040",
+            "sha256:4a70d35fdd275b054c29979da9c5d27e7045f011fdf11f736a652a03b1ffb355",
+            "sha256:b2d72a3315df3e2834be32adbbc737ca02cc443125e26bbc2cfe8695ec3814bc",
+        ]
+        .join(",");
+        let path = cache
+            .download_model(
+                "hf://ggml-org/models-moved:tinyllamas/split/stories15M-q8_0-00001-of-00003.gguf",
+                Some(&hashes),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            3
+        );
+
+        let input = json!({"prompt": "Once upon a time", "temperature": 0, "max_tokens": 24});
+        let gen = tokio::task::spawn_blocking(move || {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(100_000);
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let sampling = chat::sampling_params(&input, None);
+            let prompt = Some(extract_prompt(&input).unwrap());
+            let gen = generate(&path, 512, None, prompt, sampling, &tx, &cancel_rx).unwrap();
+            unload_model();
+            drop(tx);
+            let mut events = Vec::new();
+            while let Ok(e) = rx.try_recv() {
+                events.push(e);
+            }
+            (gen, events)
+        })
+        .await
+        .unwrap();
+        let text = text_of(&gen.1);
+        println!("split model says: {text:?}");
+        assert!(gen.0.completion_tokens > 0);
+        assert!(!text.trim().is_empty());
     }
 
     #[test]
