@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When the Coordinator pins a container image digest, the Island pulls and runs that digest instead of the tag, so a tag that moved no longer fails the digest check. The pinned digest replaces any tag or digest in the image name, and a registry port (`localhost:5000/...`) is kept
 
 ### Fixed
-- A container Cargo that reports an error (`{"type":"error", ...}`, with the text in `message` or `error`) fails the Job with that text. Before, the error was dropped and the Job succeeded with empty output whenever the container exited 0. An error line on stderr now explains a crash
+- A container Cargo that reports an error (`{"type":"error", ...}`, with the text in `message` or `error`) fails the Job with that text, prefixed `Cargo error: ` (as is "Result too large"), so the Coordinator does not hold the Cargo's or the Consumer's mistake against the Island. Before, the error was dropped and the Job succeeded with empty output whenever the container exited 0. An error line on stderr now explains a crash
 - A container Job whose container could not be created or started fails with the reason; before, it succeeded with empty output
 - Container output split by Docker inside a multi-byte UTF-8 character is joined again; before, the whole piece was dropped, which could cut a result line
 - Container output lines of several MB are no longer re-scanned for every piece that arrives

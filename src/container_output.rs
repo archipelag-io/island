@@ -7,7 +7,7 @@
 //! to deliver. It does no I/O, so the whole path from stdout text to
 //! published messages can be tested without NATS or Docker.
 
-use crate::messages::{JsonObject, LineBuffer, WorkloadOutput, MAX_RESULT_BYTES};
+use crate::messages::{JsonObject, LineBuffer, WorkloadOutput, CARGO_ERROR, MAX_RESULT_BYTES};
 use crate::nats::result_too_large;
 use tracing::{debug, info, warn};
 
@@ -128,7 +128,8 @@ impl ContainerJobOutput {
 
     /// Why the Job failed, if it did, given the container's own failure
     /// (timeout, out of memory, crash) if any. An error the Cargo reported
-    /// fails a Job whose container exited normally, and explains a crash.
+    /// fails a Job whose container exited normally (as a [`CARGO_ERROR`],
+    /// which costs the Island no Karma), and explains a crash.
     pub(crate) fn failure_reason(&self, container_failure: Option<String>) -> Option<String> {
         if let Some(reason) = &self.failure {
             return Some(reason.clone());
@@ -139,7 +140,7 @@ impl ContainerJobOutput {
                 Some(format!("{}: {}", failure, message))
             }
             (Some(failure), _) => Some(failure),
-            (None, Some(message)) => Some(message.clone()),
+            (None, Some(message)) => Some(format!("{}: {}", CARGO_ERROR, message)),
             (None, None) => None,
         }
     }
@@ -302,7 +303,7 @@ mod tests {
         out.stdout("{\"type\":\"error\",\"error\":\"No image provided\"}\n");
         assert_eq!(
             out.failure_reason(None).as_deref(),
-            Some("No image provided")
+            Some("Cargo error: No image provided")
         );
     }
 
@@ -394,7 +395,11 @@ mod tests {
             assert!(out.stdout(&big).is_empty());
         }
         let reason = out.failure_reason(None).unwrap();
-        assert!(reason.starts_with("Result too large"), "{}", reason);
+        assert!(
+            reason.starts_with("Cargo error: Result too large"),
+            "{}",
+            reason
+        );
         assert!(reason.contains("limit 32 MB"), "{}", reason);
         // Later output is ignored, and the size failure outranks a crash
         assert!(out.stdout("{\"type\":\"result\"}\n").is_empty());
@@ -458,7 +463,7 @@ mod tests {
         // The container exits 0 after reporting the error
         assert_eq!(
             out.failure_reason(None).as_deref(),
-            Some("No image provided")
+            Some("Cargo error: No image provided")
         );
     }
 
@@ -484,7 +489,7 @@ mod tests {
         assert!(published.is_empty());
         assert_eq!(
             out.failure_reason(None).as_deref(),
-            Some("Unsupported language: cobol. Use 'typescript' or 'python'")
+            Some("Cargo error: Unsupported language: cobol. Use 'typescript' or 'python'")
         );
     }
 
@@ -612,7 +617,7 @@ mod tests {
         assert_eq!(failure, None);
         assert_eq!(
             out.failure_reason(None).as_deref(),
-            Some("No image provided")
+            Some("Cargo error: No image provided")
         );
 
         // Text result with escapes

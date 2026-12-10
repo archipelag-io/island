@@ -41,6 +41,11 @@ pub const RESULT_CONTAINER_RUNTIME: &str = "container-result";
 /// error instead of being cut off.
 pub const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
 
+/// Prefix of a Job error caused by the Cargo's own output: an error it
+/// reported (often about the Consumer's input) or a result too large. The
+/// Coordinator does not hold such a failure against the Island's Karma.
+pub const CARGO_ERROR: &str = "Cargo error";
+
 /// A JSON object as a Cargo wrote it.
 pub type JsonObject = serde_json::Map<String, serde_json::Value>;
 

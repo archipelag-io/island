@@ -1292,10 +1292,11 @@ pub(crate) fn result_messages(
         .collect()
 }
 
-/// The error for a result over the limit, in MB.
+/// The error for a result over the limit, in MB (the Cargo's fault).
 pub(crate) fn result_too_large(len: usize) -> String {
     format!(
-        "Result too large: {:.1} MB (limit {} MB)",
+        "{}: Result too large: {:.1} MB (limit {} MB)",
+        crate::messages::CARGO_ERROR,
         len as f64 / (1024.0 * 1024.0),
         crate::messages::MAX_RESULT_BYTES / (1024 * 1024)
     )
@@ -1502,7 +1503,10 @@ mod tests {
         let data = "A".repeat(crate::messages::MAX_RESULT_BYTES);
         let result = result_object(serde_json::json!({"type": "result", "audio": data}));
         let err = result_messages("job-1", 1, &result, 1024 * 1024).unwrap_err();
-        assert_eq!(err.to_string(), "Result too large: 32.0 MB (limit 32 MB)");
+        assert_eq!(
+            err.to_string(),
+            "Cargo error: Result too large: 32.0 MB (limit 32 MB)"
+        );
     }
 
     #[test]

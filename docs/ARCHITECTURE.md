@@ -124,8 +124,10 @@ result object instead of tokens, and errors with `message` or `error`:
   than the server's NATS `max_payload` is sent as parts
   `{"job_id", "seq", "part", "parts", "data"}`, where `data` is a piece of the
   object's JSON text; the Coordinator joins parts `0..parts` and parses them.
-  A result over 32 MB fails the Job ("Result too large").
-- `error`: fails the Job with that text, even when the container exits 0.
+  A result over 32 MB fails the Job ("Cargo error: Result too large").
+- `error`: fails the Job with that text (as "Cargo error: <text>"), even
+  when the container exits 0. The Coordinator does not cost the Island
+  Karma for a `Cargo error`.
   An error line on stderr explains a crash.
 - A line with a `type` the Island does not know is logged and forwarded like
   a result. Lines that are not JSON objects with a `type` are logged and skipped.
