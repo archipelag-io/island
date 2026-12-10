@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-10
+
 ### Added
 - When a newer Island release is available, the update notice is followed by the catalog models the update would let this Island run (those that need a newer llama.cpp and fit its memory), for example "The update also lets this Island run 2 more models: Qwen3.8-27B and Nemotron 3.5 Lightning 30B-A3B." The line is left out when there are none or the Coordinator cannot be reached within 5 seconds
 
