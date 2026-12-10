@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Islands with 24 GB or more of video memory preload Qwen3.8-27B instead of Qwen3.5-27B, which left the catalog in December 2026, so the preloaded file now serves Jobs
+
 ## [0.9.2] - 2026-12-10
 
 ### Added
