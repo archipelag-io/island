@@ -153,6 +153,17 @@ mod tests {
     }
 
     #[test]
+    fn split_models_count_as_unlocked() {
+        // A split Cargo routes on the "-split" form of its runtime tag
+        let catalog = vec![
+            cargo("Split", Some(8_000), Some("llmcpp-split")),
+            cargo("Split 2604", Some(8_000), Some("llmcpp-2604-split")),
+        ];
+        let unlocked = unlocked_cargos(catalog, &advertised(), 32_000);
+        assert_eq!(names(&unlocked), ["Split", "Split 2604"]);
+    }
+
+    #[test]
     fn nothing_without_llmcpp() {
         let catalog = vec![cargo("Nemotron", Some(8_000), Some("llmcpp-2611"))];
         let advertised = vec!["wasm".to_string()];

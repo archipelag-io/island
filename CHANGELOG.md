@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The Island runs models whose weights are split across several files (llama.cpp's `<name>-00001-of-0000N.gguf`). A Cargo names the first shard and pins one SHA-256 per shard; the Island downloads every shard into the model's cache directory, checks each against its hash, and llama.cpp loads them together. It tells the Coordinator so with `-split` runtime tags (`llmcpp-split`, `llmcpp-2604-split`, `llmcpp-2611-split`), so older Islands are never sent a split Cargo
+
+### Changed
+- The model cache counts every file of a model against its size limit (after a restart too), and makes room for each file before downloading it rather than only for files already cached
+- A model file already on disk that matches its pinned hash is reused instead of downloaded again, so an interrupted split download resumes at the first missing shard
+- A model file in a Hugging Face repo subdirectory (`hf://repo:dir/file.gguf`) is saved under its base name; previously its download failed
+
 ### Fixed
 - Islands with 24 GB or more of video memory preload Qwen3.8-27B instead of Qwen3.5-27B, which left the catalog in December 2026, so the preloaded file now serves Jobs
 

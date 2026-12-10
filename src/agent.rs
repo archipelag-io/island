@@ -1594,12 +1594,7 @@ pub(crate) fn compute_performance_estimates_from_capabilities(
     runtimes.push("onnx".to_string());
     #[cfg(feature = "gguf")]
     {
-        runtimes.push("llmcpp".to_string());
-        runtimes.extend(
-            crate::gguf::LLAMA_CPP_RUNTIMES
-                .iter()
-                .map(|r| r.to_string()),
-        );
+        runtimes.extend(crate::gguf::llama_cpp_runtime_tags());
     }
     #[cfg(feature = "diffusers")]
     if crate::diffusers_advertised() {
@@ -1949,7 +1944,15 @@ mod tests {
         );
         // Generations are cumulative: a newer llama.cpp still loads the
         // models an older one could
-        for generation in ["llmcpp-2604", "llmcpp-2611"] {
+        // Each also in its split-GGUF form, so Cargos whose model spans
+        // several files reach only Islands that download them all
+        for generation in [
+            "llmcpp-2604",
+            "llmcpp-2611",
+            "llmcpp-split",
+            "llmcpp-2604-split",
+            "llmcpp-2611-split",
+        ] {
             assert_eq!(
                 est.supported_runtimes.contains(&generation.to_string()),
                 cfg!(feature = "gguf"),
