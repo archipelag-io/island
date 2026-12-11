@@ -29,5 +29,5 @@ Closes #
 - [ ] `ContainerConfig` construction sites updated (check both `agent.rs` and `executor.rs`)
 - [ ] `#[instrument]` spans added to new async functions with relevant fields
 - [ ] New config fields added to `config.example.toml` with documentation
-- [ ] Security-critical code paths validated (seccomp, signing, registry allowlist)
+- [ ] Security-critical code paths validated (container sandbox, signing, registry allowlist)
 - [ ] Error types defined with `thiserror` (not string errors)

@@ -3,11 +3,12 @@
 //! This module provides:
 //! - TLS pinning for coordinator/NATS connections
 //! - Registry allowlists for container images
-//! - Seccomp profiles for container sandboxing
 //! - Container signature verification (cosign)
+//!
+//! Container sandboxing (Docker's default seccomp profile, dropped
+//! capabilities, limits) lives in `docker::container_host_config`.
 
 pub mod registry;
-pub mod seccomp;
 pub mod signing;
 pub mod tls;
 

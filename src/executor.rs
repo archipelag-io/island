@@ -92,8 +92,8 @@ pub async fn run_test_job(docker: &Docker, config: &AgentConfig, prompt: &str) -
         tmpfs_mounts,
         cpu_quota,
         network_disabled: limits.network_disabled,
-        sandbox_tier: None,    // Test jobs bypass sandbox tier limits
-        seccomp_profile: None, // No seccomp for test jobs
+        sandbox_tier: None, // Test jobs bypass sandbox tier limits
+        pids_limit: docker::DEFAULT_PIDS_LIMIT,
     };
 
     info!("Starting container: {}", container_config.image);

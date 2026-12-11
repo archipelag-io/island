@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A line with an output `type` the Island does not know is logged and forwarded like a result instead of being dropped
 
 ### Changed
+- Container Cargos run with all Linux capabilities dropped and `no-new-privileges` in every sandbox tier, and with a process limit (256 restricted, 512 standard, 1024 elevated, 512 without a tier) and no swap beyond the memory limit. With no capabilities, the syscalls Docker's default seccomp profile only allows to privileged containers (mount, unshare, setns, bpf and the like) stay blocked
+- A sandbox tier's memory is now a ceiling: the container gets the lower of the tier's limit and the Island's `resource_limits.memory_mb`, so a tier never gives a container more memory than the Island owner allows. An unknown tier name gets the restricted tier's limits instead of the Island's defaults
 - The model cache counts every file of a model against its size limit (after a restart too), and makes room for each file before downloading it rather than only for files already cached
 - A model file already on disk that matches its pinned hash is reused instead of downloaded again, so an interrupted split download resumes at the first missing shard
 - A model file in a Hugging Face repo subdirectory (`hf://repo:dir/file.gguf`) is saved under its base name; previously its download failed
@@ -26,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When the Coordinator pins a container image digest, the Island pulls and runs that digest instead of the tag, so a tag that moved no longer fails the digest check. The pinned digest replaces any tag or digest in the image name, and a registry port (`localhost:5000/...`) is kept
 
 ### Fixed
+- Container Cargos can start under every sandbox tier. The tiers attached their own seccomp allowlists, which blocked syscalls runc needs to start any container (`fstatfs`, then `capset`; the restricted tier did not even allow `fstat`, `fcntl`, `openat` or `execve`), so no container Cargo could start. Every tier now runs under Docker's default seccomp profile, which is never disabled, and the Island's own allowlists are removed
+- Containers that were created but failed to attach or start are now removed; before, each such Job left a container behind
 - A container Cargo that reports an error (`{"type":"error", ...}`, with the text in `message` or `error`) fails the Job with that text, prefixed `Cargo error: ` (as is "Result too large"), so the Coordinator does not hold the Cargo's or the Consumer's mistake against the Island. Before, the error was dropped and the Job succeeded with empty output whenever the container exited 0. An error line on stderr now explains a crash
 - A container Job whose container could not be created or started fails with the reason; before, it succeeded with empty output
 - Container output split by Docker inside a multi-byte UTF-8 character is joined again; before, the whole piece was dropped, which could cut a result line
