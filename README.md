@@ -173,6 +173,9 @@ src/
 | `host.{id}.jobs` | Coordinator → Island | Job dispatch (**JetStream**) |
 | `host.{id}.status` | Island → Coordinator | Job state updates (**JetStream**) |
 | `host.{id}.output` | Island → Coordinator | Output streaming (**JetStream**) |
+| `host.{id}.progress` | Island → Coordinator | Progress updates |
+| `host.{id}.image` | Island → Coordinator | Generated images |
+| `host.{id}.result` | Island → Coordinator | A container Cargo's result object (in parts when over `max_payload`) |
 | `host.{id}.cancel` | Coordinator → Island | Cancel running job |
 
 ### JetStream Subscription

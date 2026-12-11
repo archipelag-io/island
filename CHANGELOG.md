@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Island fetches the Coordinator's Cargo signing keys in the background at startup and every hour (`/api/v1/signing-keys`, or `keys_url`), without delaying startup. It caches them in `~/.island/signing-keys.json`, and a key the Coordinator revokes is dropped at the next refresh. With Docker and at least one key it advertises `container-signed` (from the next heartbeat on), so signed Cargos only go to Islands that can check them
 - `trust_coordinator_keys = false` makes the Island trust only keys bundled with it and `trusted_keys` from its config, so a compromised Coordinator cannot add a key. A key id that is already trusted cannot be replaced
 - With Docker, the Island advertises `container-digest`: it pulls a pinned container digest by digest, so the Coordinator may send it one. A digest the Island already holds is reused without asking the registry
+- Container Cargos' results reach the Consumer. A Cargo's `{"type":"result", ...}` line is published unchanged on `host.<id>.result`; one larger than the NATS server's `max_payload` goes in parts that the Coordinator joins, and one over 32 MB fails the Job with "Result too large". With Docker the Island advertises `container-result`, so Cargos that report results this way only go to Islands that deliver them
+- A line with an output `type` the Island does not know is logged and forwarded like a result instead of being dropped
 
 ### Changed
 - The model cache counts every file of a model against its size limit (after a restart too), and makes room for each file before downloading it rather than only for files already cached
@@ -24,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When the Coordinator pins a container image digest, the Island pulls and runs that digest instead of the tag, so a tag that moved no longer fails the digest check. The pinned digest replaces any tag or digest in the image name, and a registry port (`localhost:5000/...`) is kept
 
 ### Fixed
+- A container Cargo that reports an error (`{"type":"error", ...}`, with the text in `message` or `error`) fails the Job with that text, prefixed `Cargo error: ` (as is "Result too large"), so the Coordinator does not hold the Cargo's or the Consumer's mistake against the Island. Before, the error was dropped and the Job succeeded with empty output whenever the container exited 0. An error line on stderr now explains a crash
+- A container Job whose container could not be created or started fails with the reason; before, it succeeded with empty output
+- Container output split by Docker inside a multi-byte UTF-8 character is joined again; before, the whole piece was dropped, which could cut a result line
+- Container output lines of several MB are no longer re-scanned for every piece that arrives
 - Islands with 24 GB or more of video memory preload Qwen3.8-27B instead of Qwen3.5-27B, which left the catalog in December 2026, so the preloaded file now serves Jobs
 
 ## [0.9.2] - 2026-12-10

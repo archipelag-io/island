@@ -43,6 +43,11 @@ pub mod subjects {
         format!("host.{}.preload", host_id)
     }
 
+    /// A Job's result object (container Cargos' `{"type":"result"}` lines).
+    pub fn result(host_id: &str) -> String {
+        format!("host.{}.result", host_id)
+    }
+
     /// Registration on the shared login. Anyone may publish here, so the
     /// Coordinator refuses it for an Island that has its own login.
     pub const REGISTRATION: &str = "coordinator.hosts.register";
@@ -890,6 +895,33 @@ impl NatsAgent {
         Ok(())
     }
 
+    /// Publish a Job's result object on `host.<id>.result`, unchanged.
+    ///
+    /// A result that does not fit in one NATS message (the server's
+    /// `max_payload`, 1 MB by default) is sent in parts that the Coordinator
+    /// joins again; see [`result_messages`].
+    pub async fn publish_result(
+        &self,
+        job_id: &str,
+        seq: u64,
+        result: &crate::messages::JsonObject,
+    ) -> Result<()> {
+        let max_payload = self.client.server_info().max_payload;
+        let messages = result_messages(job_id, seq, result, max_payload)?;
+        let count = messages.len();
+        for payload in messages {
+            self.client
+                .publish(subjects::result(&self.host_id), payload.into())
+                .await
+                .context("Failed to publish result")?;
+        }
+        debug!(
+            "Published result for job {} in {} message(s)",
+            job_id, count
+        );
+        Ok(())
+    }
+
     /// Get the Island's host ID
     pub fn host_id(&self) -> &str {
         &self.host_id
@@ -1190,6 +1222,139 @@ fn connect_hint(message: &str) -> Option<&'static str> {
     }
 }
 
+/// A Job's result in one message: `{"job_id", "seq", "result": {...}}`.
+#[derive(Serialize)]
+struct JobResult<'a> {
+    job_id: &'a str,
+    seq: u64,
+    result: &'a crate::messages::JsonObject,
+}
+
+/// One part of a result too large for one message. `data` is a piece of the
+/// result object's JSON text; the Coordinator joins the pieces of parts
+/// `0..parts` in order and parses the text.
+#[derive(Serialize)]
+struct JobResultPart<'a> {
+    job_id: &'a str,
+    seq: u64,
+    part: usize,
+    parts: usize,
+    data: &'a str,
+}
+
+/// Room left in each part for the envelope and the JSON escaping of
+/// numbers that grow as parts are counted.
+const RESULT_PART_OVERHEAD: usize = 256;
+
+/// The NATS messages that carry `result`: one when it fits in `max_payload`,
+/// otherwise parts of its JSON text, each within `max_payload`. Refuses a
+/// result over [`crate::messages::MAX_RESULT_BYTES`].
+pub(crate) fn result_messages(
+    job_id: &str,
+    seq: u64,
+    result: &crate::messages::JsonObject,
+    max_payload: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let max = crate::messages::MAX_RESULT_BYTES;
+    let text = serde_json::to_string(result).context("Failed to serialize result")?;
+    if text.len() > max {
+        anyhow::bail!(result_too_large(text.len()));
+    }
+
+    let whole = serde_json::to_vec(&JobResult {
+        job_id,
+        seq,
+        result,
+    })
+    .context("Failed to serialize result")?;
+    if whole.len() <= max_payload {
+        return Ok(vec![whole]);
+    }
+
+    let budget = max_payload
+        .saturating_sub(RESULT_PART_OVERHEAD + job_id.len())
+        .max(64);
+    let pieces = split_escaped(&text, budget);
+    let parts = pieces.len();
+    pieces
+        .iter()
+        .enumerate()
+        .map(|(part, data)| {
+            serde_json::to_vec(&JobResultPart {
+                job_id,
+                seq,
+                part,
+                parts,
+                data,
+            })
+            .context("Failed to serialize result part")
+        })
+        .collect()
+}
+
+/// The error for a result over the limit, in MB (the Cargo's fault).
+pub(crate) fn result_too_large(len: usize) -> String {
+    format!(
+        "{}: Result too large: {:.1} MB (limit {} MB)",
+        crate::messages::CARGO_ERROR,
+        len as f64 / (1024.0 * 1024.0),
+        crate::messages::MAX_RESULT_BYTES / (1024 * 1024)
+    )
+}
+
+/// Split `text` at character boundaries into pieces whose JSON-escaped
+/// length is at most `budget` bytes.
+fn split_escaped(text: &str, budget: usize) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (i, c) in text.char_indices() {
+        let len = escaped_len(c);
+        if used + len > budget && i > start {
+            pieces.push(&text[start..i]);
+            start = i;
+            used = 0;
+        }
+        used += len;
+    }
+    if start < text.len() || pieces.is_empty() {
+        pieces.push(&text[start..]);
+    }
+    pieces
+}
+
+/// Bytes `c` takes inside a JSON string as serde_json writes it.
+fn escaped_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// Join result messages the way the Coordinator does (tests only).
+#[cfg(test)]
+pub(crate) fn join_result_messages(messages: &[Vec<u8>]) -> crate::messages::JsonObject {
+    let decoded: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| serde_json::from_slice(m).unwrap())
+        .collect();
+    if let [single] = decoded.as_slice() {
+        if let Some(result) = single.get("result") {
+            return result.as_object().unwrap().clone();
+        }
+    }
+    let parts = decoded[0]["parts"].as_u64().unwrap() as usize;
+    assert_eq!(decoded.len(), parts);
+    let mut text = String::new();
+    for (i, m) in decoded.iter().enumerate() {
+        assert_eq!(m["part"].as_u64().unwrap() as usize, i);
+        assert_eq!(m["parts"].as_u64().unwrap() as usize, parts);
+        text.push_str(m["data"].as_str().unwrap());
+    }
+    serde_json::from_str(&text).unwrap()
+}
+
 /// Get current timestamp in milliseconds
 fn chrono_timestamp() -> i64 {
     std::time::SystemTime::now()
@@ -1287,6 +1452,69 @@ mod tests {
     }
 
     use super::*;
+
+    // --- result messages ---
+
+    fn result_object(v: serde_json::Value) -> crate::messages::JsonObject {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn small_result_is_one_message_with_the_object() {
+        let result = result_object(serde_json::json!({"type": "result", "text": "hi"}));
+        let messages = result_messages("job-1", 3, &result, 1024 * 1024).unwrap();
+        assert_eq!(messages.len(), 1);
+        let msg: serde_json::Value = serde_json::from_slice(&messages[0]).unwrap();
+        assert_eq!(
+            msg,
+            serde_json::json!({"job_id": "job-1", "seq": 3, "result": {"type": "result", "text": "hi"}})
+        );
+        assert_eq!(subjects::result("h1"), "host.h1.result");
+    }
+
+    #[test]
+    fn large_result_is_split_within_max_payload() {
+        let data = "QUJD".repeat(300_000); // 1.2 MB of base64
+        let result = result_object(serde_json::json!({"type": "result", "image": data}));
+        let max = 256 * 1024;
+        let messages = result_messages("job-1", 1, &result, max).unwrap();
+        assert!(messages.len() >= 5, "{} parts", messages.len());
+        assert!(messages.iter().all(|m| m.len() <= max));
+        assert_eq!(join_result_messages(&messages), result);
+    }
+
+    #[test]
+    fn parts_respect_escaping_and_utf8() {
+        // Quotes and newlines double in size when escaped, control
+        // characters grow sixfold, and multi-byte characters must not be cut
+        let text = "\"quoted\"\n\u{1}日本語 é ".repeat(2_000);
+        let result = result_object(serde_json::json!({"type": "result", "definition": text}));
+        let max = 1_000;
+        let messages = result_messages("a-job-id", 7, &result, max).unwrap();
+        assert!(messages.len() > 10);
+        for m in &messages {
+            assert!(m.len() <= max, "part of {} bytes", m.len());
+        }
+        assert_eq!(join_result_messages(&messages), result);
+    }
+
+    #[test]
+    fn result_over_the_limit_is_refused() {
+        let data = "A".repeat(crate::messages::MAX_RESULT_BYTES);
+        let result = result_object(serde_json::json!({"type": "result", "audio": data}));
+        let err = result_messages("job-1", 1, &result, 1024 * 1024).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Cargo error: Result too large: 32.0 MB (limit 32 MB)"
+        );
+    }
+
+    #[test]
+    fn split_escaped_covers_the_text() {
+        assert_eq!(split_escaped("", 10), vec![""]);
+        assert_eq!(split_escaped("abcdef", 4), vec!["abcd", "ef"]);
+        assert_eq!(split_escaped("a\"b", 2), vec!["a", "\"", "b"]);
+    }
     use serde_json::json;
 
     // ========================================================================

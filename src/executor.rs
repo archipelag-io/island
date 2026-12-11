@@ -53,7 +53,7 @@ pub(crate) fn parse_output_lines(
             continue;
         }
 
-        match serde_json::from_str::<WorkloadOutput>(&line) {
+        match WorkloadOutput::parse(&line) {
             Ok(output) => results.push(Ok(output)),
             Err(_) => results.push(Err(line)),
         }
@@ -115,7 +115,7 @@ pub async fn run_test_job(docker: &Docker, config: &AgentConfig, prompt: &str) -
             }
 
             // Parse JSON line
-            match serde_json::from_str::<WorkloadOutput>(&line) {
+            match WorkloadOutput::parse(&line) {
                 Ok(output) => match output {
                     WorkloadOutput::Status { message } => {
                         info!("Status: {}", message);
@@ -149,6 +149,9 @@ pub async fn run_test_job(docker: &Docker, config: &AgentConfig, prompt: &str) -
                     }
                     WorkloadOutput::Error { message } => {
                         error!("Workload error: {}", message);
+                    }
+                    WorkloadOutput::Result(object) | WorkloadOutput::Other { object, .. } => {
+                        info!("Result: {}", serde_json::Value::Object(object));
                     }
                 },
                 Err(_) => {

@@ -4,8 +4,9 @@
 
 use crate::cache::CacheManager;
 use crate::config::{AgentConfig, CapabilityOverrides};
+use crate::container_output::{ContainerJobOutput, Publish};
 use crate::docker::{self, ContainerConfig, ContainerOutput};
-use crate::messages::WorkloadOutput;
+use crate::messages::{WorkloadOutput, RESULT_CONTAINER_RUNTIME};
 use crate::metrics::collect_system_metrics;
 use crate::metrics::gpu::bandwidth_for_gpu;
 use crate::metrics::gpu::GpuMetricsCollector;
@@ -1207,7 +1208,7 @@ async fn process_wasm_output(
                         continue;
                     }
 
-                    if let Ok(workload_output) = serde_json::from_str::<WorkloadOutput>(line) {
+                    if let Ok(workload_output) = WorkloadOutput::parse(line) {
                         match &workload_output {
                             WorkloadOutput::Status { message } => {
                                 debug!("WASM status: {}", message);
@@ -1241,6 +1242,11 @@ async fn process_wasm_output(
                             }
                             WorkloadOutput::Error { message } => {
                                 error!("WASM error: {}", message);
+                            }
+                            WorkloadOutput::Result(object)
+                            | WorkloadOutput::Other { object, .. } => {
+                                seq += 1;
+                                nats.publish_result(job_id, seq, object).await?;
                             }
                         }
                     }
@@ -1394,11 +1400,8 @@ async fn execute_container_job(
     });
 
     // Track output
-    let mut seq: u64 = 0;
-    let mut buffer = String::new();
-    let mut token_count: u32 = 0;
-    let mut streaming_started = false;
-    let mut failure_reason: Option<String> = None;
+    let mut output = ContainerJobOutput::new();
+    let mut container_failure: Option<String> = None;
     let mut cancelled = false;
 
     // Lease renewal interval (every 30 seconds)
@@ -1409,66 +1412,22 @@ async fn execute_container_job(
     // Process container output and forward to NATS, with cancellation and lease renewal
     loop {
         select! {
-            output = output_rx.recv() => {
-                let Some(output) = output else { break };
-                match output {
+            next = output_rx.recv() => {
+                let Some(next) = next else { break };
+                match next {
                     ContainerOutput::Stdout(chunk) => {
-                        buffer.push_str(&chunk);
-
-                        // Process complete JSON lines
-                        while let Some(newline_pos) = buffer.find('\n') {
-                            let line = buffer[..newline_pos].to_string();
-                            buffer = buffer[newline_pos + 1..].to_string();
-
-                            if line.trim().is_empty() {
-                                continue;
-                            }
-
-                            // Parse workload output
-                            if let Ok(workload_output) = serde_json::from_str::<WorkloadOutput>(&line) {
-                                match &workload_output {
-                                    WorkloadOutput::Status { message } => {
-                                        debug!("Workload status: {}", message);
-                                        if message == "ready" && !streaming_started {
-                                            nats.publish_status(job_id, "streaming", None).await?;
-                                            streaming_started = true;
-                                        }
-                                    }
-                                    WorkloadOutput::Token { content } => {
-                                        token_count += 1;
-                                        seq += 1;
-                                        nats.publish_output(job_id, seq, content, false).await?;
-                                    }
-                                    WorkloadOutput::Progress { step, total } => {
-                                        debug!("Workload progress: {}/{}", step, total);
-                                        nats.publish_progress(job_id, *step, *total).await?;
-                                    }
-                                    WorkloadOutput::Image { data, format, width, height } => {
-                                        info!("Received image: {}x{} {}", width, height, format);
-                                        nats.publish_image(job_id, data, format, *width, *height, None).await?;
-                                    }
-                                    WorkloadOutput::Done { usage, seed } => {
-                                        debug!("Workload done: usage={:?}, seed={:?}", usage, seed);
-                                    }
-                                    WorkloadOutput::Error { message } => {
-                                        error!("Workload error: {}", message);
-                                    }
-                                }
-                            } else {
-                                debug!("Unparsed output line: {}", line);
-                            }
+                        for message in output.stdout(&chunk) {
+                            publish_container_output(nats, job_id, message, &mut output).await?;
                         }
                     }
-                    ContainerOutput::Stderr(text) => {
-                        debug!("Container stderr: {}", text);
-                    }
+                    ContainerOutput::Stderr(text) => output.stderr(&text),
                     ContainerOutput::Exit(code) => {
                         debug!("Container exited with code: {}", code);
                         break;
                     }
                     ContainerOutput::Timeout => {
                         warn!("Container timed out after {}s", DEFAULT_CONTAINER_TIMEOUT_SECS);
-                        failure_reason = Some(format!(
+                        container_failure = Some(format!(
                             "Timeout: job exceeded {}s limit",
                             DEFAULT_CONTAINER_TIMEOUT_SECS
                         ));
@@ -1476,12 +1435,12 @@ async fn execute_container_job(
                     }
                     ContainerOutput::OomKilled => {
                         error!("Container was killed due to out-of-memory");
-                        failure_reason = Some("Out of memory: container exceeded memory limit".to_string());
+                        container_failure = Some("Out of memory: container exceeded memory limit".to_string());
                         break;
                     }
                     ContainerOutput::Crashed { exit_code, reason } => {
                         error!("Container crashed: {} (exit code {})", reason, exit_code);
-                        failure_reason = Some(format!("Container crash: {}", reason));
+                        container_failure = Some(format!("Container crash: {}", reason));
                         break;
                     }
                 }
@@ -1508,23 +1467,77 @@ async fn execute_container_job(
 
     // Wait for container to fully finish (if not aborted)
     if !cancelled {
-        let _ = container_handle.await;
+        // The runner fails without an exit event when the container could
+        // not be created or started; without this the Job would succeed
+        // with empty output
+        match container_handle.await {
+            Ok(Err(e)) if container_failure.is_none() => {
+                error!("Container for job {} did not run: {:#}", job_id, e);
+                container_failure = Some(format!("Container did not run: {:#}", e));
+            }
+            Err(e) if container_failure.is_none() => {
+                container_failure = Some(format!("Container runner failed: {}", e));
+            }
+            _ => {}
+        }
+        // A last line without a newline
+        for message in output.finish() {
+            publish_container_output(nats, job_id, message, &mut output).await?;
+        }
     }
 
     // Send final status
     if cancelled {
         nats.publish_status(job_id, "cancelled", None).await?;
-    } else if let Some(reason) = failure_reason {
+    } else if let Some(reason) = output.failure_reason(container_failure) {
         nats.publish_status(job_id, "failed", Some(reason.clone()))
             .await?;
         warn!("Job {} failed: {}", job_id, reason);
     } else {
-        nats.publish_output(job_id, seq + 1, "", true).await?;
+        nats.publish_output(job_id, output.final_seq(), "", true)
+            .await?;
         nats.publish_status(job_id, "succeeded", None).await?;
-        info!("Job {} succeeded, generated {} tokens", job_id, token_count);
+        info!(
+            "Job {} succeeded: {} tokens, {} result(s)",
+            job_id,
+            output.token_count(),
+            output.result_count()
+        );
     }
 
     Ok(())
+}
+
+/// Publish one message of a container Job. A result that cannot be sent (too
+/// large) fails the Job instead of ending it early, so the container's
+/// remaining output is still read and it is cleaned up.
+async fn publish_container_output(
+    nats: &NatsAgent,
+    job_id: &str,
+    message: Publish,
+    output: &mut ContainerJobOutput,
+) -> Result<()> {
+    match message {
+        Publish::Streaming => nats.publish_status(job_id, "streaming", None).await,
+        Publish::Token { seq, content } => nats.publish_output(job_id, seq, &content, false).await,
+        Publish::Progress { step, total } => nats.publish_progress(job_id, step, total).await,
+        Publish::Image {
+            data,
+            format,
+            width,
+            height,
+        } => {
+            nats.publish_image(job_id, &data, &format, width, height, None)
+                .await
+        }
+        Publish::Result { seq, object } => {
+            if let Err(e) = nats.publish_result(job_id, seq, &object).await {
+                error!("Could not deliver the result of job {}: {:#}", job_id, e);
+                output.fail(e.to_string());
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Detect NVIDIA GPU using nvidia-smi command
@@ -1622,6 +1635,9 @@ pub(crate) fn apply_capability_overrides(
 /// - `container-signed`: with Docker and a trusted key it checks signatures.
 ///   Without the tag the Coordinator sends it no signed Cargo, so none can
 ///   fail here.
+/// - `container-result`: with Docker, it forwards a Cargo's
+///   `{"type":"result"}` lines. Older Islands drop them, so the Coordinator
+///   sends Cargos that report results this way only to Islands with the tag.
 ///
 /// An Island that requires signatures on every container Job
 /// (`require_signature`) stops advertising plain `container`, so it is not
@@ -1637,6 +1653,7 @@ fn advertise_container_capabilities(
     }
     if docker_available {
         runtimes.push(DIGEST_CONTAINER_RUNTIME.to_string());
+        runtimes.push(RESULT_CONTAINER_RUNTIME.to_string());
     }
     if docker_available && can_verify {
         runtimes.push(SIGNED_CONTAINER_RUNTIME.to_string());
@@ -2004,19 +2021,33 @@ mod tests {
         };
         assert_eq!(
             advertised(true, true, false),
-            ["wasm", "container", "container-digest", "container-signed"]
+            [
+                "wasm",
+                "container",
+                "container-digest",
+                "container-result",
+                "container-signed"
+            ]
         );
         assert_eq!(
             advertised(true, false, false),
-            ["wasm", "container", "container-digest"]
+            ["wasm", "container", "container-digest", "container-result"]
         );
         assert_eq!(advertised(false, true, false), ["wasm", "container"]);
         // Requiring signatures on every Job drops plain containers
         assert_eq!(
             advertised(true, true, true),
-            ["wasm", "container-digest", "container-signed"]
+            [
+                "wasm",
+                "container-digest",
+                "container-result",
+                "container-signed"
+            ]
         );
-        assert_eq!(advertised(true, false, true), ["wasm", "container-digest"]);
+        assert_eq!(
+            advertised(true, false, true),
+            ["wasm", "container-digest", "container-result"]
+        );
     }
 
     #[test]

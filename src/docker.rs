@@ -207,6 +207,54 @@ impl ContainerConfig {
     }
 }
 
+/// Decodes a byte stream as UTF-8 across frame boundaries: a character split
+/// between two frames is held back until the rest arrives. Invalid bytes
+/// become U+FFFD instead of losing the whole frame.
+#[derive(Default)]
+pub(crate) struct Utf8Stream {
+    pending: Vec<u8>,
+}
+
+impl Utf8Stream {
+    pub(crate) fn decode(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        let mut rest: &[u8] = &self.pending;
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
+                    out.push_str(text);
+                    rest = &[];
+                    break;
+                }
+                Err(e) => {
+                    let (valid, after) = rest.split_at(e.valid_up_to());
+                    out.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                    match e.error_len() {
+                        Some(n) => {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                            rest = &after[n..];
+                        }
+                        // Incomplete character at the end: wait for more
+                        None => {
+                            rest = after;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.pending = rest.to_vec();
+        out
+    }
+
+    /// Whatever is left when the stream ends (an incomplete character).
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        let rest = std::mem::take(&mut self.pending);
+        (!rest.is_empty()).then(|| String::from_utf8_lossy(&rest).into_owned())
+    }
+}
+
 /// Output chunk from container
 #[derive(Debug)]
 pub enum ContainerOutput {
@@ -431,16 +479,22 @@ pub async fn run_container_streaming(
 
     // Run container with timeout
     let run_result = timeout(timeout_duration, async {
-        // Read output and send to channel
+        // Read output and send to channel. Docker frames can split a UTF-8
+        // character, so each stream keeps an incomplete one for the next frame
+        // (dropping such a frame would cut a result line in two).
+        let mut stdout_text = Utf8Stream::default();
+        let mut stderr_text = Utf8Stream::default();
         while let Some(output) = attached.output.next().await {
             match output {
                 Ok(LogOutput::StdOut { message }) => {
-                    if let Ok(text) = String::from_utf8(message.to_vec()) {
+                    let text = stdout_text.decode(&message);
+                    if !text.is_empty() {
                         let _ = output_tx.send(ContainerOutput::Stdout(text)).await;
                     }
                 }
                 Ok(LogOutput::StdErr { message }) => {
-                    if let Ok(text) = String::from_utf8(message.to_vec()) {
+                    let text = stderr_text.decode(&message);
+                    if !text.is_empty() {
                         debug!("Container stderr: {}", text);
                         let _ = output_tx.send(ContainerOutput::Stderr(text)).await;
                     }
@@ -450,6 +504,12 @@ pub async fn run_container_streaming(
                 }
                 _ => {}
             }
+        }
+        if let Some(text) = stdout_text.finish() {
+            let _ = output_tx.send(ContainerOutput::Stdout(text)).await;
+        }
+        if let Some(text) = stderr_text.finish() {
+            let _ = output_tx.send(ContainerOutput::Stderr(text)).await;
         }
 
         // Wait for container to finish
@@ -662,6 +722,29 @@ pub(crate) fn signal_name(signal: i64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf8_stream_joins_split_characters() {
+        let text = "Grüße 日本語";
+        let bytes = text.as_bytes();
+        let mut stream = Utf8Stream::default();
+        let mut out = String::new();
+        // One byte at a time splits every multi-byte character
+        for b in bytes {
+            out.push_str(&stream.decode(std::slice::from_ref(b)));
+        }
+        assert_eq!(out, text);
+        assert_eq!(stream.finish(), None);
+    }
+
+    #[test]
+    fn utf8_stream_replaces_invalid_bytes() {
+        let mut stream = Utf8Stream::default();
+        assert_eq!(stream.decode(b"a\xffb"), "a\u{fffd}b");
+        // An incomplete character left at the end
+        assert_eq!(stream.decode(b"c\xe6\x97"), "c");
+        assert_eq!(stream.finish().as_deref(), Some("\u{fffd}"));
+    }
 
     // ── build_image_reference ──────────────────────────────────────
 

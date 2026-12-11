@@ -9,6 +9,7 @@ mod cache;
 #[cfg_attr(not(feature = "gguf"), allow(dead_code))]
 mod chat;
 mod config;
+mod container_output;
 mod credentials;
 #[cfg(feature = "diffusers")]
 mod diffusers;
