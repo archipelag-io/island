@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A line with an output `type` the Island does not know is logged and forwarded like a result instead of being dropped
 
 ### Changed
-- Container Cargos run with all Linux capabilities dropped and `no-new-privileges` in every sandbox tier, and with a process limit (256 restricted, 512 standard, 1024 elevated, 512 without a tier) and no swap beyond the memory limit. With no capabilities, the syscalls Docker's default seccomp profile only allows to privileged containers (mount, bpf, ptrace and the like) stay blocked
+- Container Cargos run with all Linux capabilities dropped and `no-new-privileges` in every sandbox tier, and with a process limit (256 restricted, 512 standard, 1024 elevated, 512 without a tier) and no swap beyond the memory limit. With no capabilities, the syscalls Docker's default seccomp profile only allows to privileged containers (mount, unshare, setns, bpf and the like) stay blocked
 - A sandbox tier's memory is now a ceiling: the container gets the lower of the tier's limit and the Island's `resource_limits.memory_mb`, so a tier never gives a container more memory than the Island owner allows. An unknown tier name gets the restricted tier's limits instead of the Island's defaults
 - The model cache counts every file of a model against its size limit (after a restart too), and makes room for each file before downloading it rather than only for files already cached
 - A model file already on disk that matches its pinned hash is reused instead of downloaded again, so an interrupted split download resumes at the first missing shard

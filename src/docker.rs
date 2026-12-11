@@ -241,7 +241,7 @@ impl ContainerConfig {
 /// - Docker's default seccomp profile. No custom profile is passed, so the
 ///   daemon's built-in one applies; it is never disabled.
 /// - All Linux capabilities dropped. Docker's default profile only allows the
-///   syscalls that need a capability (mount, bpf, ptrace and the like) when
+///   syscalls that need a capability (mount, unshare, setns, bpf and the like) when
 ///   the container holds that capability, so they stay blocked too.
 /// - `no-new-privileges`: setuid binaries cannot raise privileges.
 /// - Process, memory (no extra swap) and CPU limits; network `none` unless
