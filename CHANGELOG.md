@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-11
+
 ### Added
 - The Island runs models whose weights are split across several files (llama.cpp's `<name>-00001-of-0000N.gguf`). A Cargo names the first shard and pins one SHA-256 per shard; the Island downloads every shard into the model's cache directory, checks each against its hash, and llama.cpp loads them together. It tells the Coordinator so with `-split` runtime tags (`llmcpp-split`, `llmcpp-2604-split`, `llmcpp-2611-split`), so older Islands are never sent a split Cargo
 - Signed container Cargos: when the Coordinator marks a Job as signed, the Island checks the image's cosign signature against its trusted keys before pulling, then pulls and runs exactly the signed digest. A Job that fails the check reports "Cargo verification failed". The check runs inside the Island, so the `cosign` program is no longer needed
