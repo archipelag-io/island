@@ -37,7 +37,6 @@ src/
 ├── security/            # Hardening
 │   ├── signing.rs       # cosign signature verification (in-process)
 │   ├── registry.rs      # Allowlists
-│   ├── seccomp.rs       # Syscall filtering
 │   └── tls.rs           # Certificate pinning
 └── update/              # Auto-update system
     ├── verify.rs        # Ed25519 signatures

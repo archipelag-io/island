@@ -512,27 +512,46 @@ mod tests {
     /// A 64x48 red PNG.
     const RED_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAwCAIAAAAuKetIAAAAUklEQVR4nO3PMQ0AIADAMEAI/qUgCxEcDcmqYJtn7/GzpQNeNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oF2vFwFk2XER3gAAAABJRU5ErkJggg==";
 
-    /// Run `image` the way a container Job runs (sandbox tier, read-only
-    /// root, tmpfs, no network) and feed its output through the Job handler.
+    /// Run `image` the way a container Job runs (standard sandbox tier,
+    /// read-only root, tmpfs) and feed its output through the Job handler.
     async fn run_cargo(
         docker: &bollard::Docker,
         image: &str,
         input: serde_json::Value,
     ) -> (ContainerJobOutput, Vec<Publish>, Option<String>) {
-        use crate::docker::{run_verified_container, ContainerConfig, ContainerOutput};
-        let config = ContainerConfig {
+        let config = cargo_config(image, input, "standard");
+        let (out, published, failure) = run_cargo_config(docker, config).await;
+        (out, published, failure.expect("container ran"))
+    }
+
+    /// A container Job's config for `image` under sandbox `tier`, with the
+    /// Island's default resource limits (as `execute_container_job` builds it).
+    fn cargo_config(
+        image: &str,
+        input: serde_json::Value,
+        tier: &str,
+    ) -> crate::docker::ContainerConfig {
+        crate::docker::ContainerConfig {
             image: image.to_string(),
             input: input.to_string(),
             read_only_rootfs: true,
             tmpfs_mounts: crate::executor::build_tmpfs_mounts(true, 256),
-            network_disabled: true,
-            // No sandbox tier: the tiers' seccomp profiles do not let runc
-            // 1.3 start a container (fstatfs, capset), a separate problem.
-            // The rest matches a container Job.
-            sandbox_tier: None,
-            memory_bytes: Some(1024 * 1024 * 1024),
+            sandbox_tier: Some(tier.to_string()),
             ..Default::default()
-        };
+        }
+    }
+
+    /// Run a container Job and feed its output through the Job handler. The
+    /// outer `Err` is the runner's error (the container did not start).
+    async fn run_cargo_config(
+        docker: &bollard::Docker,
+        config: crate::docker::ContainerConfig,
+    ) -> (
+        ContainerJobOutput,
+        Vec<Publish>,
+        Result<Option<String>, String>,
+    ) {
+        use crate::docker::{run_verified_container, ContainerOutput};
         let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         let docker = docker.clone();
         let runner = tokio::spawn(async move { run_verified_container(&docker, config, tx).await });
@@ -552,9 +571,9 @@ mod tests {
                 }
             }
         }
-        runner.await.unwrap().unwrap();
+        let ran = runner.await.unwrap().map_err(|e| format!("{:#}", e));
         published.extend(out.finish());
-        (out, published, failure)
+        (out, published, ran.map(|_| failure))
     }
 
     /// Needs Docker and the Cargo images built from workload-containers:
@@ -635,5 +654,95 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("class Person"));
+    }
+
+    /// Containers named like the Island's Job containers.
+    async fn job_containers(docker: &bollard::Docker) -> Vec<String> {
+        let mut filters = std::collections::HashMap::new();
+        filters.insert("name".to_string(), vec!["archipelag-job-".to_string()]);
+        docker
+            .list_containers(Some(bollard::container::ListContainersOptions {
+                all: true,
+                filters,
+                ..Default::default()
+            }))
+            .await
+            .expect("list containers")
+            .into_iter()
+            .flat_map(|c| c.names.unwrap_or_default())
+            .collect()
+    }
+
+    /// Every sandbox tier starts real Cargo images, which run to completion
+    /// and report their result, and no container is left behind, including
+    /// one that fails to start. Needs Docker and the images built as for
+    /// `container_results_end_to_end`:
+    ///
+    /// ```text
+    /// ISLAND_E2E_RESIZE_IMAGE=cr-test/resize:local \
+    /// ISLAND_E2E_JSON_TO_TYPES_IMAGE=cr-test/json-to-types:local \
+    ///   cargo test --features gguf container_cargos_run_under_every_sandbox_tier -- --ignored
+    /// ```
+    #[tokio::test]
+    #[ignore = "needs Docker and locally built Cargo images"]
+    async fn container_cargos_run_under_every_sandbox_tier() {
+        let resize = std::env::var("ISLAND_E2E_RESIZE_IMAGE").expect("ISLAND_E2E_RESIZE_IMAGE");
+        let json_to_types = std::env::var("ISLAND_E2E_JSON_TO_TYPES_IMAGE")
+            .expect("ISLAND_E2E_JSON_TO_TYPES_IMAGE");
+        let docker = crate::docker::connect().await.expect("Docker");
+        let before = job_containers(&docker).await;
+
+        for tier in ["restricted", "standard", "elevated"] {
+            let config = cargo_config(
+                &resize,
+                serde_json::json!({"image": RED_PNG, "width": 32}),
+                tier,
+            );
+            let (out, published, ran) = run_cargo_config(&docker, config).await;
+            let failure = ran.unwrap_or_else(|e| panic!("resize under {tier}: {e}"));
+            assert_eq!(out.failure_reason(failure), None, "resize under {tier}");
+            let result = only_result(&published);
+            assert_eq!(
+                (result["width"].clone(), result["height"].clone()),
+                (32.into(), 24.into()),
+                "resize under {tier}"
+            );
+
+            let config = cargo_config(
+                &json_to_types,
+                serde_json::json!({"json": {"id": 1, "ok": true}, "name": "Row",
+                                   "language": "typescript"}),
+                tier,
+            );
+            let (out, published, ran) = run_cargo_config(&docker, config).await;
+            let failure = ran.unwrap_or_else(|e| panic!("json-to-types under {tier}: {e}"));
+            assert_eq!(
+                out.failure_reason(failure),
+                None,
+                "json-to-types under {tier}"
+            );
+            let result = only_result(&published);
+            assert!(
+                result["definition"]
+                    .as_str()
+                    .unwrap()
+                    .contains("interface Row"),
+                "json-to-types under {tier}: {result:?}"
+            );
+        }
+
+        // A container that is created but cannot start (a GPU device that
+        // does not exist) fails the run and is still removed
+        let mut config = cargo_config(&resize, serde_json::json!({}), "elevated");
+        config.gpu_devices = Some(vec!["99".to_string()]);
+        let (_, _, ran) = run_cargo_config(&docker, config).await;
+        let err = ran.expect_err("a request for a missing GPU fails to start");
+        assert!(err.contains("Failed to start container"), "{err}");
+
+        assert_eq!(
+            job_containers(&docker).await,
+            before,
+            "containers left behind"
+        );
     }
 }

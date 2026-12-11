@@ -8,7 +8,7 @@ The Island software runs on contributor machines and executes Cargos dispatched 
 - **WASM execution** — Wasmtime runtime with WASI, fuel metering, and timeout enforcement
 - **NATS with JetStream** — Durable job subscriptions with ack-on-spawn, core NATS fallback
 - **Heartbeat & metrics** — System, GPU, and cache metrics reported every 10 seconds
-- **Security** — Cosign signature verification, registry allowlist, seccomp profiles per sandbox tier
+- **Security** — Cosign signature verification, registry allowlist, sandbox tiers on top of Docker's default seccomp profile with all capabilities dropped
 - **Image caching** — LRU eviction, warm workload tracking, pre-pull on startup
 - **Self-update** — Polls coordinator for new versions, Ed25519 signature verification
 - **Persistent state** — Pairing status and WASM cache in `~/.island/`
@@ -130,7 +130,7 @@ src/
 │                            #   - JetStream pull consumer (with core fallback)
 │                            #   - JobSubscription enum
 ├── docker.rs                # Container management (Bollard)
-│                            #   - Security: seccomp, read-only rootfs, network isolation
+│                            #   - Sandbox tiers: dropped capabilities, read-only rootfs, network isolation
 │                            #   - GPU passthrough, resource limits
 │                            #   - Real-time output streaming
 ├── executor.rs              # Test job execution helper
@@ -149,7 +149,6 @@ src/
 │   ├── mod.rs
 │   ├── signing.rs           # Cosign signature verification (in-process)
 │   ├── registry.rs          # Registry allowlist enforcement
-│   ├── seccomp.rs           # Seccomp profile generation
 │   └── tls.rs               # TLS certificate pinning (stubbed)
 └── update/
     ├── mod.rs               # Update checker (30 min poll)
@@ -190,18 +189,21 @@ The Island prefers JetStream pull consumers for reliable job delivery:
 
 ### Sandbox Tiers
 
-| Tier | Memory | Timeout | Network | GPU | Seccomp |
-|------|--------|---------|---------|-----|---------|
-| `restricted` | 256 MB | 60s | Disabled | No | Minimal |
-| `standard` | 1 GB | 300s | Disabled | Yes | Default |
-| `elevated` | 8 GB | 600s | Allowed | Yes | GPU/Network |
+| Tier | Memory (at most) | Timeout | CPUs | Processes | Network | GPU |
+|------|------------------|---------|------|-----------|---------|-----|
+| `restricted` | 256 MB | 60s | 1 | 256 | Disabled | No |
+| `standard` | 1 GB | 300s | 2 | 512 | Disabled | Yes |
+| `elevated` | 8 GB | 600s | 4 | 1024 | Allowed | Yes |
+
+The memory limit is the lower of the tier's and the Island's own `resource_limits.memory_mb`. An unknown tier gets `restricted`. 256 MB is too little for heavier Cargos (OCR, video transcoding), so such Cargos need the `standard` or `elevated` tier.
 
 ### Container Isolation
 
 - Read-only root filesystem (tmpfs `/tmp` for writable space)
 - Network mode `none` by default
-- All Linux capabilities dropped
-- Seccomp syscall filtering per sandbox tier
+- All Linux capabilities dropped, `no-new-privileges`
+- Docker's default seccomp profile in every tier (with no capabilities, its capability-gated syscalls stay blocked too)
+- Process, memory (no extra swap) and CPU limits
 - Image digest verification
 - Registry allowlist enforcement
 - Cosign signature verification (optional)
@@ -234,7 +236,6 @@ mise run clean           # Clean build artifacts
 | `config.rs` | TOML parsing, defaults, validation |
 | `security/signing.rs` | Signature verification |
 | `security/registry.rs` | Allowlist, digest checking |
-| `security/seccomp.rs` | Profile generation |
 
 ## Benchmarks
 

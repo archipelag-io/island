@@ -17,8 +17,6 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-use crate::security::seccomp::{ProfileType, SeccompProfile};
-
 /// Connect to the Docker daemon
 pub async fn connect() -> Result<Docker> {
     let docker =
@@ -100,6 +98,7 @@ pub async fn verify_image_digest(
 }
 
 /// Container configuration for a workload
+#[derive(Debug, Clone, PartialEq)]
 pub struct ContainerConfig {
     pub image: String,
     pub input: String,
@@ -124,9 +123,8 @@ pub struct ContainerConfig {
     /// Sandbox tier for trust-level-based resource limits
     /// Values: "restricted", "standard", "elevated"
     pub sandbox_tier: Option<String>,
-    /// Seccomp profile JSON string for syscall filtering
-    /// Applied via Docker SecurityOpt as "seccomp=<json>"
-    pub seccomp_profile: Option<String>,
+    /// Maximum number of processes and threads in the container
+    pub pids_limit: i64,
 }
 
 impl Default for ContainerConfig {
@@ -143,67 +141,144 @@ impl Default for ContainerConfig {
             cpu_quota: None,
             network_disabled: true, // Secure by default: no network access
             sandbox_tier: Some("standard".to_string()),
-            seccomp_profile: None,
+            pids_limit: DEFAULT_PIDS_LIMIT,
+        }
+    }
+}
+
+/// Process and thread limit for a container without a sandbox tier.
+pub const DEFAULT_PIDS_LIMIT: i64 = 512;
+
+/// The limits of one sandbox tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxTier {
+    /// Upper bound on the container's memory: the Island's own
+    /// `memory_mb` applies when it is lower
+    pub max_memory_mb: i64,
+    pub timeout_seconds: u64,
+    /// CPU quota in microseconds per 100ms period (100000 = 1 CPU)
+    pub cpu_quota: i64,
+    pub pids_limit: i64,
+    pub network: bool,
+    pub gpu: bool,
+}
+
+impl SandboxTier {
+    pub const RESTRICTED: Self = Self {
+        max_memory_mb: 256,
+        timeout_seconds: 60,
+        cpu_quota: 100_000,
+        pids_limit: 256,
+        network: false,
+        gpu: false,
+    };
+    pub const STANDARD: Self = Self {
+        max_memory_mb: 1024,
+        timeout_seconds: 300,
+        cpu_quota: 200_000,
+        pids_limit: 512,
+        network: false,
+        gpu: true,
+    };
+    pub const ELEVATED: Self = Self {
+        max_memory_mb: 8 * 1024,
+        timeout_seconds: 600,
+        cpu_quota: 400_000,
+        pids_limit: 1024,
+        network: true,
+        gpu: true,
+    };
+
+    /// The tier with this name. An unknown name gets the most restrictive
+    /// tier, never a looser one.
+    pub fn named(name: &str) -> Self {
+        match name {
+            "restricted" => Self::RESTRICTED,
+            "standard" => Self::STANDARD,
+            "elevated" => Self::ELEVATED,
+            other => {
+                warn!("Unknown sandbox tier {:?}, using restricted", other);
+                Self::RESTRICTED
+            }
         }
     }
 }
 
 impl ContainerConfig {
-    /// Apply sandbox tier resource limits
+    /// Apply the sandbox tier's limits.
     ///
-    /// Sandbox tiers:
-    /// - "restricted": 256MB RAM, 60s timeout, no network, no GPU
-    /// - "standard": 1GB RAM, 300s timeout, no network
-    /// - "elevated": 8GB RAM, 600s timeout, network allowed, GPU allowed
+    /// | Tier | Memory (at most) | Timeout | CPUs | Processes | Network | GPU |
+    /// |------|------------------|---------|------|-----------|---------|-----|
+    /// | restricted | 256 MB | 60 s | 1 | 256 | none | no |
+    /// | standard | 1 GB | 300 s | 2 | 512 | none | if configured |
+    /// | elevated | 8 GB | 600 s | 4 | 1024 | yes | if configured |
+    ///
+    /// The memory limit is the lower of the tier's and the Island's own
+    /// (`resource_limits.memory_mb`), so a tier never gives a container more
+    /// than the Island owner allows. Every tier runs under Docker's default
+    /// seccomp profile with all capabilities dropped (see
+    /// [`container_host_config`]).
     pub fn apply_sandbox_tier(&mut self) {
-        let profile_type = match self.sandbox_tier.as_deref() {
-            Some("restricted") => {
-                self.memory_bytes = Some(256 * 1024 * 1024); // 256MB
-                self.timeout_seconds = 60;
-                self.network_disabled = true;
-                self.gpu_devices = None; // No GPU access
-                self.cpu_quota = Some(100_000); // 1 CPU
-                ProfileType::Minimal
-            }
-            Some("standard") => {
-                self.memory_bytes = Some(1024 * 1024 * 1024); // 1GB
-                self.timeout_seconds = 300;
-                self.network_disabled = true;
-                // GPU access if specified
-                self.cpu_quota = Some(200_000); // 2 CPUs
-                ProfileType::Default
-            }
-            Some("elevated") => {
-                self.memory_bytes = Some(8 * 1024 * 1024 * 1024); // 8GB
-                self.timeout_seconds = 600;
-                self.network_disabled = false; // Network allowed
-                                               // GPU access if specified
-                self.cpu_quota = Some(400_000); // 4 CPUs
-                                                // Use GPU profile if GPU devices are configured, otherwise Network
-                if self.gpu_devices.is_some() {
-                    ProfileType::Gpu
-                } else {
-                    ProfileType::Network
-                }
-            }
-            _ => {
-                // Default to standard if unknown
-                debug!("Unknown sandbox tier, using standard defaults");
-                ProfileType::Default
-            }
+        let Some(name) = self.sandbox_tier.as_deref() else {
+            return;
         };
-
-        // Apply seccomp profile for this tier
-        match SeccompProfile::for_type(profile_type).to_json() {
-            Ok(json) => {
-                self.seccomp_profile = Some(json);
-                debug!("Applied {:?} seccomp profile", profile_type);
-            }
-            Err(e) => {
-                warn!("Failed to serialize seccomp profile: {}", e);
-                // Continue without seccomp rather than failing the job
-            }
+        let tier = SandboxTier::named(name);
+        let tier_max = tier.max_memory_mb * 1024 * 1024;
+        self.memory_bytes = Some(self.memory_bytes.map_or(tier_max, |m| m.min(tier_max)));
+        self.timeout_seconds = tier.timeout_seconds;
+        self.cpu_quota = Some(tier.cpu_quota);
+        self.pids_limit = tier.pids_limit;
+        self.network_disabled = !tier.network;
+        if !tier.gpu {
+            self.gpu_devices = None;
         }
+    }
+}
+
+/// Docker host settings for a Cargo's container.
+///
+/// Every container gets this hardening, whatever its tier:
+/// - Docker's default seccomp profile. No custom profile is passed, so the
+///   daemon's built-in one applies; it is never disabled.
+/// - All Linux capabilities dropped. Docker's default profile only allows the
+///   syscalls that need a capability (mount, bpf, ptrace and the like) when
+///   the container holds that capability, so they stay blocked too.
+/// - `no-new-privileges`: setuid binaries cannot raise privileges.
+/// - Process, memory (no extra swap) and CPU limits; network `none` unless
+///   the tier allows it; read-only root filesystem when configured.
+pub(crate) fn container_host_config(config: &ContainerConfig) -> HostConfig {
+    // GPU access (only if devices are actually specified)
+    let device_requests = config.gpu_devices.as_ref().and_then(|devices| {
+        if devices.is_empty() {
+            None
+        } else {
+            Some(vec![DeviceRequest {
+                driver: Some("nvidia".to_string()),
+                device_ids: Some(devices.clone()),
+                capabilities: Some(vec![vec!["gpu".to_string()]]),
+                ..Default::default()
+            }])
+        }
+    });
+
+    HostConfig {
+        device_requests,
+        memory: config.memory_bytes,
+        // Same as memory: no swap on top of the memory limit
+        memory_swap: config.memory_bytes,
+        pids_limit: Some(config.pids_limit),
+        readonly_rootfs: Some(config.read_only_rootfs),
+        // Tmpfs mounts (e.g., /tmp for writable temp space when rootfs is read-only)
+        tmpfs: config.tmpfs_mounts.clone(),
+        cpu_quota: config.cpu_quota,
+        network_mode: if config.network_disabled {
+            Some("none".to_string())
+        } else {
+            None
+        },
+        cap_drop: Some(vec!["ALL".to_string()]),
+        security_opt: Some(vec!["no-new-privileges:true".to_string()]),
+        ..Default::default()
     }
 }
 
@@ -340,7 +415,6 @@ pub async fn run_container_streaming(
     output_tx: mpsc::Sender<ContainerOutput>,
 ) -> Result<i64> {
     let container_name = format!("archipelag-job-{}", uuid::Uuid::new_v4());
-    let timeout_duration = Duration::from_secs(config.timeout_seconds);
 
     // Verify image digest if one was specified
     if let Some(ref expected_digest) = config.expected_digest {
@@ -354,47 +428,7 @@ pub async fn run_container_streaming(
         );
     }
 
-    // Configure GPU access (only if devices are actually specified)
-    let device_requests = config.gpu_devices.as_ref().and_then(|devices| {
-        if devices.is_empty() {
-            None
-        } else {
-            Some(vec![DeviceRequest {
-                driver: Some("nvidia".to_string()),
-                device_ids: Some(devices.clone()),
-                capabilities: Some(vec![vec!["gpu".to_string()]]),
-                ..Default::default()
-            }])
-        }
-    });
-
-    // Build seccomp security option if a profile is provided
-    let security_opt = config
-        .seccomp_profile
-        .as_ref()
-        .map(|profile_json| vec![format!("seccomp={}", profile_json)]);
-
-    // Create container with resource limits
-    let host_config = HostConfig {
-        device_requests,
-        // Memory limit
-        memory: config.memory_bytes,
-        // Read-only root filesystem for security
-        readonly_rootfs: Some(config.read_only_rootfs),
-        // Tmpfs mounts (e.g., /tmp for writable temp space when rootfs is read-only)
-        tmpfs: config.tmpfs_mounts.clone(),
-        // CPU quota (microseconds per 100ms period)
-        cpu_quota: config.cpu_quota,
-        // Network isolation: disable network access for workloads (security)
-        network_mode: if config.network_disabled {
-            Some("none".to_string())
-        } else {
-            None
-        },
-        // Seccomp profile for syscall filtering
-        security_opt,
-        ..Default::default()
-    };
+    let host_config = container_host_config(&config);
 
     if config.read_only_rootfs {
         debug!(
@@ -409,10 +443,6 @@ pub async fn run_container_streaming(
 
     if config.network_disabled {
         debug!("Container network access disabled (network_mode: none)");
-    }
-
-    if config.seccomp_profile.is_some() {
-        debug!("Container seccomp profile applied");
     }
 
     let container_config = Config {
@@ -443,6 +473,41 @@ pub async fn run_container_streaming(
 
     let container_id = container.id.clone();
 
+    let result =
+        run_created_container(docker, &config, &container_name, &container_id, output_tx).await;
+
+    // Remove the container whether or not it ran: one that failed to attach
+    // or start would otherwise be left behind
+    let remove_options = RemoveContainerOptions {
+        force: true,
+        ..Default::default()
+    };
+    if let Err(e) = docker
+        .remove_container(&container_id, Some(remove_options))
+        .await
+    {
+        warn!("Failed to remove container: {}", e);
+    }
+
+    let exit_code = result?;
+    debug!(
+        "Container {} finished with exit code {}",
+        container_name, exit_code
+    );
+    Ok(exit_code)
+}
+
+/// Attach to a created container, send its input, start it and stream its
+/// output until it exits or times out. The caller removes the container.
+async fn run_created_container(
+    docker: &Docker,
+    config: &ContainerConfig,
+    container_name: &str,
+    container_id: &str,
+    output_tx: mpsc::Sender<ContainerOutput>,
+) -> Result<i64> {
+    let timeout_duration = Duration::from_secs(config.timeout_seconds);
+
     // Attach to container for stdin/stdout
     let attach_options = bollard::container::AttachContainerOptions::<String> {
         stdin: Some(true),
@@ -453,7 +518,7 @@ pub async fn run_container_streaming(
     };
 
     let mut attached = docker
-        .attach_container(&container_id, Some(attach_options))
+        .attach_container(container_id, Some(attach_options))
         .await
         .context("Failed to attach to container")?;
 
@@ -473,7 +538,7 @@ pub async fn run_container_streaming(
     // Start container (input is already in the pipe buffer)
     debug!("Starting container: {}", container_name);
     docker
-        .start_container(&container_id, None::<StartContainerOptions<String>>)
+        .start_container(container_id, None::<StartContainerOptions<String>>)
         .await
         .context("Failed to start container")?;
 
@@ -517,7 +582,7 @@ pub async fn run_container_streaming(
             condition: "not-running",
         };
 
-        let mut wait_stream = docker.wait_container(&container_id, Some(wait_options));
+        let mut wait_stream = docker.wait_container(container_id, Some(wait_options));
         if let Some(result) = wait_stream.next().await {
             match result {
                 Ok(r) => r.status_code,
@@ -535,7 +600,7 @@ pub async fn run_container_streaming(
     let exit_code = match run_result {
         Ok(code) => {
             // Inspect container to get detailed exit info
-            let (final_code, oom_killed) = inspect_container_exit(docker, &container_id).await;
+            let (final_code, oom_killed) = inspect_container_exit(docker, container_id).await;
             let code = final_code.unwrap_or(code);
 
             if oom_killed {
@@ -569,30 +634,13 @@ pub async fn run_container_streaming(
             let _ = output_tx.send(ContainerOutput::Timeout).await;
 
             // Kill the container
-            if let Err(e) = kill_container(docker, &container_id).await {
+            if let Err(e) = kill_container(docker, container_id).await {
                 warn!("Failed to kill container: {}", e);
             }
 
             -1 // Return -1 for timeout
         }
     };
-
-    // Clean up container
-    let remove_options = RemoveContainerOptions {
-        force: true,
-        ..Default::default()
-    };
-    if let Err(e) = docker
-        .remove_container(&container_id, Some(remove_options))
-        .await
-    {
-        warn!("Failed to remove container: {}", e);
-    }
-
-    debug!(
-        "Container {} finished with exit code {}",
-        container_name, exit_code
-    );
 
     Ok(exit_code)
 }
@@ -876,85 +924,147 @@ mod tests {
         assert!(config.gpu_devices.is_none(), "no GPU by default");
         assert!(config.expected_digest.is_none());
         assert_eq!(config.sandbox_tier, Some("standard".to_string()));
-        assert!(config.seccomp_profile.is_none());
+        assert_eq!(config.pids_limit, DEFAULT_PIDS_LIMIT);
     }
 
     // ── apply_sandbox_tier ─────────────────────────────────────────
 
-    #[test]
-    fn apply_sandbox_tier_restricted() {
+    const MB: i64 = 1024 * 1024;
+
+    fn tiered(tier: &str) -> ContainerConfig {
         let mut config = ContainerConfig {
-            sandbox_tier: Some("restricted".to_string()),
+            sandbox_tier: Some(tier.to_string()),
             gpu_devices: Some(vec!["0".to_string()]),
             ..Default::default()
         };
         config.apply_sandbox_tier();
+        config
+    }
 
-        assert_eq!(config.memory_bytes, Some(256 * 1024 * 1024));
+    #[test]
+    fn apply_sandbox_tier_restricted() {
+        let config = tiered("restricted");
+        assert_eq!(config.memory_bytes, Some(256 * MB));
         assert_eq!(config.timeout_seconds, 60);
         assert!(config.network_disabled);
         assert!(config.gpu_devices.is_none(), "restricted tier strips GPU");
         assert_eq!(config.cpu_quota, Some(100_000));
-        assert!(config.seccomp_profile.is_some());
+        assert_eq!(config.pids_limit, 256);
     }
 
     #[test]
     fn apply_sandbox_tier_standard() {
-        let mut config = ContainerConfig {
-            sandbox_tier: Some("standard".to_string()),
-            ..Default::default()
-        };
-        config.apply_sandbox_tier();
-
-        assert_eq!(config.memory_bytes, Some(1024 * 1024 * 1024));
+        let config = tiered("standard");
+        assert_eq!(config.memory_bytes, Some(1024 * MB));
         assert_eq!(config.timeout_seconds, 300);
         assert!(config.network_disabled);
+        assert!(config.gpu_devices.is_some());
         assert_eq!(config.cpu_quota, Some(200_000));
-        assert!(config.seccomp_profile.is_some());
+        assert_eq!(config.pids_limit, 512);
     }
 
     #[test]
-    fn apply_sandbox_tier_elevated_with_gpu() {
-        let mut config = ContainerConfig {
-            sandbox_tier: Some("elevated".to_string()),
-            gpu_devices: Some(vec!["0".to_string()]),
-            ..Default::default()
-        };
-        config.apply_sandbox_tier();
-
-        assert_eq!(config.memory_bytes, Some(8 * 1024 * 1024 * 1024));
+    fn apply_sandbox_tier_elevated() {
+        let config = tiered("elevated");
+        assert_eq!(config.memory_bytes, Some(8 * 1024 * MB));
         assert_eq!(config.timeout_seconds, 600);
         assert!(!config.network_disabled, "elevated tier allows network");
+        assert!(config.gpu_devices.is_some());
         assert_eq!(config.cpu_quota, Some(400_000));
-        assert!(config.seccomp_profile.is_some());
+        assert_eq!(config.pids_limit, 1024);
     }
 
     #[test]
-    fn apply_sandbox_tier_elevated_without_gpu() {
+    fn apply_sandbox_tier_never_raises_the_islands_memory_limit() {
         let mut config = ContainerConfig {
             sandbox_tier: Some("elevated".to_string()),
-            gpu_devices: None,
+            memory_bytes: Some(2048 * MB),
             ..Default::default()
         };
         config.apply_sandbox_tier();
+        assert_eq!(config.memory_bytes, Some(2048 * MB));
 
-        assert!(!config.network_disabled);
-        assert!(config.seccomp_profile.is_some());
+        // Without an Island limit the tier's applies
+        let mut config = ContainerConfig {
+            sandbox_tier: Some("standard".to_string()),
+            memory_bytes: None,
+            ..Default::default()
+        };
+        config.apply_sandbox_tier();
+        assert_eq!(config.memory_bytes, Some(1024 * MB));
     }
 
     #[test]
-    fn apply_sandbox_tier_unknown_defaults_to_standard_seccomp() {
+    fn apply_sandbox_tier_unknown_is_restricted() {
+        let unknown = ContainerConfig {
+            sandbox_tier: Some("restricted".to_string()),
+            ..tiered("unknown_tier")
+        };
+        assert_eq!(unknown, tiered("restricted"));
+        assert_eq!(SandboxTier::named(""), SandboxTier::RESTRICTED);
+    }
+
+    #[test]
+    fn apply_sandbox_tier_without_tier_keeps_the_islands_limits() {
         let mut config = ContainerConfig {
-            sandbox_tier: Some("unknown_tier".to_string()),
+            sandbox_tier: None,
+            network_disabled: false,
             ..Default::default()
         };
-        let original_memory = config.memory_bytes;
-        let original_timeout = config.timeout_seconds;
         config.apply_sandbox_tier();
+        assert_eq!(config.memory_bytes, Some(8 * 1024 * MB));
+        assert_eq!(config.timeout_seconds, 300);
+        assert!(!config.network_disabled);
+    }
 
-        // Unknown tier only applies the default seccomp profile; does NOT override memory/timeout
-        assert_eq!(config.memory_bytes, original_memory);
-        assert_eq!(config.timeout_seconds, original_timeout);
-        assert!(config.seccomp_profile.is_some());
+    // ── container_host_config ──────────────────────────────────────
+
+    #[test]
+    fn every_tier_is_hardened_on_top_of_dockers_default_seccomp() {
+        for tier in ["restricted", "standard", "elevated", "unknown"] {
+            let config = tiered(tier);
+            let host = container_host_config(&config);
+            assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]), "{tier}");
+            assert_eq!(host.cap_add, None, "{tier}");
+            // No custom seccomp profile (Docker's default applies), never
+            // unconfined, and no-new-privileges
+            assert_eq!(
+                host.security_opt,
+                Some(vec!["no-new-privileges:true".to_string()]),
+                "{tier}"
+            );
+            assert_ne!(host.privileged, Some(true), "{tier}");
+            assert_eq!(host.pids_limit, Some(config.pids_limit), "{tier}");
+            assert_eq!(host.memory, config.memory_bytes, "{tier}");
+            assert_eq!(host.memory_swap, config.memory_bytes, "{tier}");
+            assert_eq!(host.cpu_quota, config.cpu_quota, "{tier}");
+            assert_eq!(host.readonly_rootfs, Some(true), "{tier}");
+        }
+    }
+
+    #[test]
+    fn only_the_elevated_tier_has_network() {
+        assert_eq!(
+            container_host_config(&tiered("restricted")).network_mode,
+            Some("none".to_string())
+        );
+        assert_eq!(
+            container_host_config(&tiered("standard")).network_mode,
+            Some("none".to_string())
+        );
+        assert_eq!(
+            container_host_config(&tiered("elevated")).network_mode,
+            None
+        );
+    }
+
+    #[test]
+    fn gpu_devices_become_a_device_request() {
+        let host = container_host_config(&tiered("elevated"));
+        let requests = host.device_requests.expect("device request");
+        assert_eq!(requests[0].device_ids, Some(vec!["0".to_string()]));
+        assert!(container_host_config(&tiered("restricted"))
+            .device_requests
+            .is_none());
     }
 }

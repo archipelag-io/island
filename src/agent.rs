@@ -1387,7 +1387,7 @@ async fn execute_container_job(
         cpu_quota,
         network_disabled: limits.network_disabled,
         sandbox_tier,
-        seccomp_profile: None, // Applied by apply_sandbox_tier()
+        pids_limit: docker::DEFAULT_PIDS_LIMIT,
     };
 
     // Create channel for container output
