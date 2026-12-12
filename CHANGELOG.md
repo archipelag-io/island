@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-12
+
 ### Added
 - A container Cargo's memory is sized for the Cargo: the Coordinator sends the Cargo's `required_ram_mb` with the Job, and the container gets that plus a quarter (at least 256 MB) as headroom, capped at the sandbox tier's ceiling and the Island's `resource_limits.memory_mb`. A Cargo that needs more than that is refused before its image is pulled ("Not enough memory for this Cargo: ..."), instead of being killed for running out of memory. Jobs from older Coordinators, and Cargos that state no need, get the tier's previous limit
 - With Docker, the Island advertises `container-memory` and reports its container memory limit (`resource_limits.memory_mb`) as `container_memory_mb` in its heartbeat, so the Coordinator only sends it Cargos that fit
