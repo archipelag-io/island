@@ -1611,15 +1611,18 @@ impl ResultSender {
     }
 
     /// Wait until every queued result is delivered: how many were, or why
-    /// one was not.
+    /// one was not. The task stays owned here while waiting, so dropping
+    /// the sender (a cancelled Job) still stops delivery.
     async fn finish(&mut self) -> std::result::Result<usize, String> {
         self.tx = None;
-        match self.task.take() {
+        let delivered = match self.task.as_mut() {
             Some(task) => task
                 .await
                 .unwrap_or_else(|e| Err(format!("Result delivery failed: {}", e))),
             None => Ok(0),
-        }
+        };
+        self.task = None;
+        delivered
     }
 }
 
