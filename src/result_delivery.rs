@@ -49,10 +49,9 @@ pub(crate) struct RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// About a minute per message in all (15 s for each of 5 attempts, plus
-    /// 1 + 2 + 4 + 8 s of pauses), so a Coordinator restart or blue-green
-    /// switch is ridden out, and well within what the Job's lease allows
-    /// (it is renewed while the Island waits).
+    /// Up to 90 s per message (15 s for each of 5 attempts, plus 1 + 2 + 4
+    /// + 8 s of pauses), so a Coordinator restart or blue-green switch is
+    /// ridden out. The Job's lease is renewed while the Island waits.
     pub(crate) const DEFAULT: Self = Self {
         attempts: 5,
         timeout: Duration::from_secs(15),
