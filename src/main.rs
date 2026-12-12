@@ -70,6 +70,7 @@ mod onnx;
 #[cfg(feature = "pipeline")]
 mod pipeline;
 mod preload;
+mod result_delivery;
 #[allow(dead_code)]
 mod security;
 #[cfg(feature = "pipeline")]

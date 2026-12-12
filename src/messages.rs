@@ -35,6 +35,17 @@ pub struct ImageGenInput {
 /// that report their result this way to Islands with this tag.
 pub const RESULT_CONTAINER_RUNTIME: &str = "container-result";
 
+/// Runtime tag an Island advertises when it sizes a container Cargo's memory
+/// from the Cargo's `required_ram_mb` (and reports its own container memory
+/// limit as `container_memory_mb`). Older Islands give every Cargo of a
+/// sandbox tier the same limit (256 MB for restricted), so the Coordinator
+/// sends a Cargo that needs more than that only to Islands with this tag.
+pub const MEMORY_CONTAINER_RUNTIME: &str = "container-memory";
+
+/// Start of a Job error for a result the Coordinator never acknowledged
+/// (see `result_delivery`).
+pub const RESULT_NOT_ACKNOWLEDGED: &str = "Result not acknowledged by the Coordinator";
+
 /// Largest result one Job may return, measured as the JSON text of its
 /// result object (and the longest stdout line the Island buffers). Base64
 /// images, PDFs and audio fit; a larger result fails the Job with a clear

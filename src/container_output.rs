@@ -525,15 +525,21 @@ mod tests {
     }
 
     /// A container Job's config for `image` under sandbox `tier`, with the
-    /// Island's default resource limits (as `execute_container_job` builds it).
+    /// Island's default resource limits and memory sized for a Cargo that
+    /// needs 512 MB, as resize and json-to-types state (as
+    /// `execute_container_job` builds it).
     fn cargo_config(
         image: &str,
         input: serde_json::Value,
         tier: &str,
     ) -> crate::docker::ContainerConfig {
+        let named = crate::docker::SandboxTier::named(tier);
+        let memory_mb = crate::docker::container_memory_mb(Some(512), Some(&named), 8192).unwrap();
+        assert_eq!(memory_mb, 768);
         crate::docker::ContainerConfig {
             image: image.to_string(),
             input: input.to_string(),
+            memory_bytes: Some(memory_mb as i64 * 1024 * 1024),
             read_only_rootfs: true,
             tmpfs_mounts: crate::executor::build_tmpfs_mounts(true, 256),
             sandbox_tier: Some(tier.to_string()),

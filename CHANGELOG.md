@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- A container Cargo's memory is sized for the Cargo: the Coordinator sends the Cargo's `required_ram_mb` with the Job, and the container gets that plus a quarter (at least 256 MB) as headroom, capped at the sandbox tier's ceiling and the Island's `resource_limits.memory_mb`. A Cargo that needs more than that is refused before its image is pulled ("Not enough memory for this Cargo: ..."), instead of being killed for running out of memory. Jobs from older Coordinators, and Cargos that state no need, get the tier's previous limit
+- With Docker, the Island advertises `container-memory` and reports its container memory limit (`resource_limits.memory_mb`) as `container_memory_mb` in its heartbeat, so the Coordinator only sends it Cargos that fit
+- Acknowledged results: when the Coordinator asks for it (`result_ack` in the Job), each result message is a NATS request, and the Island reports "succeeded" only after the Coordinator replied that every result is stored. The status then says how many results were stored (`results`). A message without a reply is sent again (5 attempts of 15 s, with pauses of 1, 2, 4 and 8 s; the Job's lease is renewed meanwhile); if a result's last part does not complete it, the whole result is sent again. A result that is never acknowledged fails the Job ("Result not acknowledged by the Coordinator: ...") instead of letting it succeed without its result; one the Coordinator refuses fails it with the Coordinator's reason. Older Coordinators do not ask, and results are published as before
+- Results are delivered in the background, in order, so waiting for acknowledgements never stalls reading the Cargo's output
+
+### Changed
+- Sandbox tier memory ceilings rise from 256 MB / 1 GB / 8 GB to 4 GB / 8 GB / 16 GB (restricted / standard / elevated). The ceiling now bounds what a Cargo of that tier may ask for, not what every Cargo gets; the previous limits stay the defaults for Cargos without `required_ram_mb`, and a container still never gets more than the Island's `resource_limits.memory_mb`
+
 ## [0.10.0] - 2026-12-11
 
 ### Added
