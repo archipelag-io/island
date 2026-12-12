@@ -6,7 +6,7 @@ use crate::cache::CacheManager;
 use crate::config::{AgentConfig, CapabilityOverrides};
 use crate::container_output::{ContainerJobOutput, Publish};
 use crate::docker::{self, ContainerConfig, ContainerOutput};
-use crate::messages::{WorkloadOutput, RESULT_CONTAINER_RUNTIME};
+use crate::messages::{WorkloadOutput, MEMORY_CONTAINER_RUNTIME, RESULT_CONTAINER_RUNTIME};
 use crate::metrics::collect_system_metrics;
 use crate::metrics::gpu::bandwidth_for_gpu;
 use crate::metrics::gpu::GpuMetricsCollector;
@@ -774,6 +774,9 @@ impl Agent {
             self.signature_verifier.can_verify(),
             self.config.signing.require_signature,
         );
+        if self.docker.is_some() {
+            estimates.container_memory_mb = Some(self.config.workload.resource_limits.memory_mb);
+        }
 
         debug!(
             "Performance estimates: bandwidth={:?} GB/s, llm_tok_s={:?}, max_containers={:?}, wasm_mem={:?}MB",
@@ -1305,6 +1308,23 @@ async fn execute_container_job(
         anyhow::bail!("Image not allowed: {}", e);
     }
 
+    // Size the container's memory for this Cargo before pulling anything: a
+    // Cargo that needs more than its tier or this Island allows is refused
+    // now instead of being killed for running out of memory later
+    let limits = &config.workload.resource_limits;
+    let tier = job.sandbox_tier.as_deref().map(docker::SandboxTier::named);
+    let memory_mb =
+        docker::container_memory_mb(job.required_ram_mb, tier.as_ref(), limits.memory_mb).map_err(
+            |reason| {
+                error!("Job {} refused: {}", job_id, reason);
+                anyhow::anyhow!(reason)
+            },
+        )?;
+    info!(
+        "Container memory for job {}: {} MB (Cargo needs {:?} MB, tier {:?})",
+        job_id, memory_mb, job.required_ram_mb, job.sandbox_tier
+    );
+
     // One normalized digest for the signature check, the pull and the
     // post-pull digest check
     let digest = match job.image_digest.as_deref().filter(|d| !d.is_empty()) {
@@ -1353,9 +1373,8 @@ async fn execute_container_job(
     // Prepare container config
     let input_json = serde_json::to_string(&job.input).context("Failed to serialize job input")?;
 
-    // Build resource limits from config (can be overridden by sandbox_tier)
-    let limits = &config.workload.resource_limits;
-    let memory_bytes = Some((limits.memory_mb * 1024 * 1024) as i64);
+    // Memory sized above; the sandbox tier caps it again at its ceiling
+    let memory_bytes = Some((memory_mb * 1024 * 1024) as i64);
 
     // Set up tmpfs mounts if read-only rootfs is enabled
     let tmpfs_mounts = if limits.read_only_rootfs {
@@ -1399,8 +1418,10 @@ async fn execute_container_job(
         docker::run_verified_container(&docker_clone, container_config, output_tx).await
     });
 
-    // Track output
+    // Track output. Results go to the Coordinator in the background, so
+    // waiting for its acknowledgements never stalls reading the container.
     let mut output = ContainerJobOutput::new();
+    let mut results = ResultSender::start(nats.clone(), job_id.clone(), job.result_ack);
     let mut container_failure: Option<String> = None;
     let mut cancelled = false;
 
@@ -1417,7 +1438,7 @@ async fn execute_container_job(
                 match next {
                     ContainerOutput::Stdout(chunk) => {
                         for message in output.stdout(&chunk) {
-                            publish_container_output(nats, job_id, message, &mut output).await?;
+                            publish_container_output(nats, job_id, message, &results).await?;
                         }
                     }
                     ContainerOutput::Stderr(text) => output.stderr(&text),
@@ -1482,40 +1503,144 @@ async fn execute_container_job(
         }
         // A last line without a newline
         for message in output.finish() {
-            publish_container_output(nats, job_id, message, &mut output).await?;
+            publish_container_output(nats, job_id, message, &results).await?;
         }
+    }
+
+    // Every result delivered (and, when the Coordinator acknowledges them,
+    // stored) before the Job may succeed. The lease is kept alive meanwhile.
+    let mut delivery: std::result::Result<usize, String> = Ok(0);
+    if !cancelled {
+        let finished = results.finish();
+        tokio::pin!(finished);
+        delivery = loop {
+            select! {
+                delivered = &mut finished => break delivered,
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        info!("Container job {} cancelled while its results were delivered", job_id);
+                        cancelled = true;
+                        break Ok(0);
+                    }
+                }
+                _ = lease_interval.tick() => {
+                    if let Err(e) = nats.renew_lease(job_id, LEASE_EXTENSION_SECS).await {
+                        warn!("Failed to renew lease for job {}: {}", job_id, e);
+                    }
+                }
+            }
+        };
     }
 
     // Send final status
     if cancelled {
         nats.publish_status(job_id, "cancelled", None).await?;
-    } else if let Some(reason) = output.failure_reason(container_failure) {
+    } else if let Some(reason) = output
+        .failure_reason(container_failure)
+        .or(delivery.as_ref().err().cloned())
+    {
         nats.publish_status(job_id, "failed", Some(reason.clone()))
             .await?;
         warn!("Job {} failed: {}", job_id, reason);
     } else {
         nats.publish_output(job_id, output.final_seq(), "", true)
             .await?;
-        nats.publish_status(job_id, "succeeded", None).await?;
+        let delivered = delivery.unwrap_or_default();
+        if job.result_ack {
+            // Tells the Coordinator every result is already stored
+            nats.publish_succeeded_with_results(job_id, delivered)
+                .await?;
+        } else {
+            nats.publish_status(job_id, "succeeded", None).await?;
+        }
         info!(
-            "Job {} succeeded: {} tokens, {} result(s)",
+            "Job {} succeeded: {} tokens, {} of {} result(s) delivered{}",
             job_id,
             output.token_count(),
-            output.result_count()
+            delivered,
+            output.result_count(),
+            if job.result_ack {
+                " and acknowledged"
+            } else {
+                ""
+            }
         );
     }
 
     Ok(())
 }
 
-/// Publish one message of a container Job. A result that cannot be sent (too
-/// large) fails the Job instead of ending it early, so the container's
-/// remaining output is still read and it is cleaned up.
+/// Delivers a container Job's results in the background, one at a time and
+/// in the order the Cargo wrote them (see [`NatsAgent::deliver_result`]).
+/// The first result that cannot be delivered ends delivery; later ones are
+/// dropped and the Job fails with that result's error.
+struct ResultSender {
+    tx: Option<mpsc::Sender<(u64, crate::messages::JsonObject)>>,
+    task: Option<tokio::task::JoinHandle<std::result::Result<usize, String>>>,
+}
+
+impl ResultSender {
+    fn start(nats: NatsAgent, job_id: String, acknowledged: bool) -> Self {
+        // A few results may wait; beyond that the Cargo's output waits
+        let (tx, mut rx) = mpsc::channel::<(u64, crate::messages::JsonObject)>(4);
+        let task = tokio::spawn(async move {
+            let mut delivered = 0;
+            while let Some((seq, object)) = rx.recv().await {
+                nats.deliver_result(&job_id, seq, &object, acknowledged)
+                    .await
+                    .inspect_err(|e| {
+                        error!("Could not deliver the result of job {}: {}", job_id, e)
+                    })?;
+                delivered += 1;
+            }
+            Ok(delivered)
+        });
+        Self {
+            tx: Some(tx),
+            task: Some(task),
+        }
+    }
+
+    /// Queue a result. Once delivery has failed, results are dropped.
+    async fn send(&self, seq: u64, object: crate::messages::JsonObject) {
+        if let Some(tx) = &self.tx {
+            if tx.send((seq, object)).await.is_err() {
+                debug!("Result {} dropped: delivery already failed", seq);
+            }
+        }
+    }
+
+    /// Wait until every queued result is delivered: how many were, or why
+    /// one was not.
+    async fn finish(&mut self) -> std::result::Result<usize, String> {
+        self.tx = None;
+        match self.task.take() {
+            Some(task) => task
+                .await
+                .unwrap_or_else(|e| Err(format!("Result delivery failed: {}", e))),
+            None => Ok(0),
+        }
+    }
+}
+
+impl Drop for ResultSender {
+    /// A cancelled Job's results are not delivered any more
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Publish one message of a container Job. Results are handed to the
+/// [`ResultSender`]; one that cannot be delivered fails the Job at the end
+/// instead of ending it early, so the container's remaining output is still
+/// read and it is cleaned up.
 async fn publish_container_output(
     nats: &NatsAgent,
     job_id: &str,
     message: Publish,
-    output: &mut ContainerJobOutput,
+    results: &ResultSender,
 ) -> Result<()> {
     match message {
         Publish::Streaming => nats.publish_status(job_id, "streaming", None).await,
@@ -1531,10 +1656,7 @@ async fn publish_container_output(
                 .await
         }
         Publish::Result { seq, object } => {
-            if let Err(e) = nats.publish_result(job_id, seq, &object).await {
-                error!("Could not deliver the result of job {}: {:#}", job_id, e);
-                output.fail(e.to_string());
-            }
+            results.send(seq, object).await;
             Ok(())
         }
     }
@@ -1638,6 +1760,10 @@ pub(crate) fn apply_capability_overrides(
 /// - `container-result`: with Docker, it forwards a Cargo's
 ///   `{"type":"result"}` lines. Older Islands drop them, so the Coordinator
 ///   sends Cargos that report results this way only to Islands with the tag.
+/// - `container-memory`: with Docker, it sizes a container's memory from the
+///   Cargo's `required_ram_mb` (up to the tier's ceiling and the Island's
+///   `container_memory_mb`). Older Islands give a whole tier one limit, so
+///   the Coordinator sends a Cargo that needs more than that only here.
 ///
 /// An Island that requires signatures on every container Job
 /// (`require_signature`) stops advertising plain `container`, so it is not
@@ -1654,6 +1780,7 @@ fn advertise_container_capabilities(
     if docker_available {
         runtimes.push(DIGEST_CONTAINER_RUNTIME.to_string());
         runtimes.push(RESULT_CONTAINER_RUNTIME.to_string());
+        runtimes.push(MEMORY_CONTAINER_RUNTIME.to_string());
     }
     if docker_available && can_verify {
         runtimes.push(SIGNED_CONTAINER_RUNTIME.to_string());
@@ -1724,6 +1851,8 @@ pub(crate) fn compute_performance_estimates_from_capabilities(
         estimated_llm_tok_s,
         max_concurrent_containers: Some(max_containers),
         wasm_memory_limit_mb: Some(wasm_mem),
+        // Set by the agent, which knows the configured limit
+        container_memory_mb: None,
         supported_runtimes: runtimes,
         supported_quantization_formats: quantization_formats,
         nats_rtt_ms: None,
@@ -2026,12 +2155,19 @@ mod tests {
                 "container",
                 "container-digest",
                 "container-result",
+                "container-memory",
                 "container-signed"
             ]
         );
         assert_eq!(
             advertised(true, false, false),
-            ["wasm", "container", "container-digest", "container-result"]
+            [
+                "wasm",
+                "container",
+                "container-digest",
+                "container-result",
+                "container-memory"
+            ]
         );
         assert_eq!(advertised(false, true, false), ["wasm", "container"]);
         // Requiring signatures on every Job drops plain containers
@@ -2041,12 +2177,18 @@ mod tests {
                 "wasm",
                 "container-digest",
                 "container-result",
+                "container-memory",
                 "container-signed"
             ]
         );
         assert_eq!(
             advertised(true, false, true),
-            ["wasm", "container-digest", "container-result"]
+            [
+                "wasm",
+                "container-digest",
+                "container-result",
+                "container-memory"
+            ]
         );
     }
 

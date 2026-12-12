@@ -134,6 +134,11 @@ pub struct PerformanceEstimates {
     pub max_concurrent_containers: Option<u32>,
     /// Wasmtime linear memory limit in MB (if WASM runtime supported)
     pub wasm_memory_limit_mb: Option<u32>,
+    /// Most memory one container Cargo may get on this Island
+    /// (`resource_limits.memory_mb`), with Docker only. The Coordinator
+    /// places a Cargo here only if its `required_ram_mb` fits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_memory_mb: Option<u64>,
     /// Supported runtime types
     pub supported_runtimes: Vec<String>,
     /// Quantization-format runtimes this binary can execute (`gguf` for stock
@@ -267,6 +272,17 @@ pub struct AssignJob {
     /// Sandbox tier for trust-level-based resource limits
     /// Values: "restricted", "standard", "elevated"
     pub sandbox_tier: Option<String>,
+    /// Memory the Cargo needs, in MB: a container's memory limit is sized
+    /// from it (see `docker::container_memory_mb`). Older Coordinators do
+    /// not send it.
+    #[serde(default)]
+    pub required_ram_mb: Option<u64>,
+    /// The Coordinator acknowledges each result message (NATS request and
+    /// reply), so the Island reports "succeeded" only once every result is
+    /// stored (see `result_delivery`). Older Coordinators do not send it and
+    /// never reply, so results are published as before.
+    #[serde(default)]
+    pub result_ack: bool,
     /// Pipeline configuration (present when this is a pipeline shard job)
     #[serde(default)]
     pub pipeline_config: Option<serde_json::Value>,
@@ -337,6 +353,11 @@ pub struct JobStatus {
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// On "succeeded" of a container Job whose results the Coordinator
+    /// acknowledged: how many results it stored. Its presence tells the
+    /// Coordinator that no result is still on its way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub results: Option<usize>,
     pub timestamp: i64,
 }
 
@@ -778,12 +799,32 @@ impl NatsAgent {
         state: &str,
         error: Option<String>,
     ) -> Result<()> {
-        let msg = JobStatus {
+        self.send_status(JobStatus {
             job_id: job_id.to_string(),
             state: state.to_string(),
             error,
+            results: None,
             timestamp: chrono_timestamp(),
-        };
+        })
+        .await
+    }
+
+    /// Publish "succeeded" for a Job whose `results` results the
+    /// Coordinator acknowledged (see `result_delivery`).
+    pub async fn publish_succeeded_with_results(&self, job_id: &str, results: usize) -> Result<()> {
+        self.send_status(JobStatus {
+            job_id: job_id.to_string(),
+            state: "succeeded".to_string(),
+            error: None,
+            results: Some(results),
+            timestamp: chrono_timestamp(),
+        })
+        .await
+    }
+
+    async fn send_status(&self, msg: JobStatus) -> Result<()> {
+        let job_id = &msg.job_id;
+        let state = &msg.state;
 
         let payload = serde_json::to_vec(&msg).context("Failed to serialize status")?;
 
@@ -918,6 +959,43 @@ impl NatsAgent {
         debug!(
             "Published result for job {} in {} message(s)",
             job_id, count
+        );
+        Ok(())
+    }
+
+    /// Deliver a Job's result object: published as before
+    /// ([`Self::publish_result`]), or, when the Coordinator acknowledges
+    /// results (`acknowledged`), sent as requests until it says the result
+    /// is stored (see [`crate::result_delivery`]). Returns the Job's error
+    /// when the result could not be delivered.
+    pub async fn deliver_result(
+        &self,
+        job_id: &str,
+        seq: u64,
+        result: &crate::messages::JsonObject,
+        acknowledged: bool,
+    ) -> std::result::Result<(), String> {
+        if !acknowledged {
+            return self
+                .publish_result(job_id, seq, result)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        let max_payload = self.client.server_info().max_payload;
+        let messages =
+            result_messages(job_id, seq, result, max_payload).map_err(|e| e.to_string())?;
+        crate::result_delivery::deliver(
+            self,
+            &messages,
+            crate::result_delivery::RetryPolicy::DEFAULT,
+        )
+        .await
+        .map_err(|e| e.job_error())?;
+        debug!(
+            "Result {} of job {} stored by the Coordinator ({} message(s))",
+            seq,
+            job_id,
+            messages.len()
         );
         Ok(())
     }
@@ -1184,6 +1262,20 @@ pub fn parse_nats_url(nats_url: &str) -> (String, Option<(String, String)>) {
         (format!("{}{}", scheme, host_part), credentials)
     } else {
         (nats_url.to_string(), None)
+    }
+}
+
+impl crate::result_delivery::ResultTransport for NatsAgent {
+    async fn request(&self, payload: Vec<u8>, timeout: Duration) -> Result<Vec<u8>> {
+        let request = async_nats::Request::new()
+            .payload(payload.into())
+            .timeout(Some(timeout));
+        let reply = self
+            .client
+            .send_request(subjects::result(&self.host_id), request)
+            .await
+            .context("Result request failed")?;
+        Ok(reply.payload.to_vec())
     }
 }
 
@@ -1591,6 +1683,27 @@ mod tests {
     }
 
     #[test]
+    fn assign_job_memory_and_result_ack_are_optional() {
+        // An older Coordinator sends neither
+        let job: AssignJob = serde_json::from_value(full_assign_job_json()).unwrap();
+        assert_eq!(job.required_ram_mb, None);
+        assert!(!job.result_ack);
+
+        let mut value = full_assign_job_json();
+        value["required_ram_mb"] = serde_json::json!(2048);
+        value["result_ack"] = serde_json::json!(true);
+        let job: AssignJob = serde_json::from_value(value).unwrap();
+        assert_eq!(job.required_ram_mb, Some(2048));
+        assert!(job.result_ack);
+
+        // A Cargo without a stated need
+        let mut value = full_assign_job_json();
+        value["required_ram_mb"] = serde_json::Value::Null;
+        let job: AssignJob = serde_json::from_value(value).unwrap();
+        assert_eq!(job.required_ram_mb, None);
+    }
+
+    #[test]
     fn test_assign_job_all_fields() {
         let json_str = serde_json::to_string(&full_assign_job_json()).unwrap();
         let job: AssignJob = serde_json::from_str(&json_str).unwrap();
@@ -1931,6 +2044,7 @@ mod tests {
                 estimated_llm_tok_s: Some(45.0),
                 max_concurrent_containers: Some(4),
                 wasm_memory_limit_mb: Some(256),
+                container_memory_mb: Some(8192),
                 supported_runtimes: vec!["container".to_string(), "wasm".to_string()],
                 supported_quantization_formats: vec!["gguf".to_string()],
                 nats_rtt_ms: Some(12.5),
@@ -1962,14 +2076,30 @@ mod tests {
             job_id: "j1".to_string(),
             state: "running".to_string(),
             error: None,
+            results: None,
             timestamp: 100,
         };
         let json_str = serde_json::to_string(&msg).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         assert_eq!(v["job_id"], "j1");
         assert_eq!(v["state"], "running");
-        // error should be absent when None
+        // error and results should be absent when None
         assert!(v.get("error").is_none());
+        assert!(v.get("results").is_none());
+    }
+
+    #[test]
+    fn job_status_says_how_many_results_were_acknowledged() {
+        let msg = JobStatus {
+            job_id: "j1".to_string(),
+            state: "succeeded".to_string(),
+            error: None,
+            results: Some(0),
+            timestamp: 100,
+        };
+        let v = serde_json::to_value(&msg).unwrap();
+        // Zero is sent too: it says no result is on its way
+        assert_eq!(v["results"], 0);
     }
 
     #[test]
@@ -1978,6 +2108,7 @@ mod tests {
             job_id: "j1".to_string(),
             state: "failed".to_string(),
             error: Some("OOM killed".to_string()),
+            results: None,
             timestamp: 100,
         };
         let json_str = serde_json::to_string(&msg).unwrap();

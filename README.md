@@ -174,7 +174,7 @@ src/
 | `host.{id}.output` | Island → Coordinator | Output streaming (**JetStream**) |
 | `host.{id}.progress` | Island → Coordinator | Progress updates |
 | `host.{id}.image` | Island → Coordinator | Generated images |
-| `host.{id}.result` | Island → Coordinator | A container Cargo's result object (in parts when over `max_payload`) |
+| `host.{id}.result` | Island → Coordinator | A container Cargo's result object (in parts when over `max_payload`); a request the Coordinator acknowledges when the Job asks for it (`result_ack`) |
 | `host.{id}.cancel` | Coordinator → Island | Cancel running job |
 
 ### JetStream Subscription
@@ -189,13 +189,19 @@ The Island prefers JetStream pull consumers for reliable job delivery:
 
 ### Sandbox Tiers
 
-| Tier | Memory (at most) | Timeout | CPUs | Processes | Network | GPU |
-|------|------------------|---------|------|-----------|---------|-----|
-| `restricted` | 256 MB | 60s | 1 | 256 | Disabled | No |
-| `standard` | 1 GB | 300s | 2 | 512 | Disabled | Yes |
-| `elevated` | 8 GB | 600s | 4 | 1024 | Allowed | Yes |
+| Tier | Memory: default / ceiling | Timeout | CPUs | Processes | Network | GPU |
+|------|---------------------------|---------|------|-----------|---------|-----|
+| `restricted` | 256 MB / 4 GB | 60s | 1 | 256 | Disabled | No |
+| `standard` | 1 GB / 8 GB | 300s | 2 | 512 | Disabled | Yes |
+| `elevated` | 8 GB / 16 GB | 600s | 4 | 1024 | Allowed | Yes |
 
-The memory limit is the lower of the tier's and the Island's own `resource_limits.memory_mb`. An unknown tier gets `restricted`. 256 MB is too little for heavier Cargos (OCR, video transcoding), so such Cargos need the `standard` or `elevated` tier.
+A container's memory is sized for its Cargo: the Cargo's `required_ram_mb` (sent by the Coordinator) plus headroom of a quarter, at least 256 MB (the `/tmp` tmpfs and the page cache count against the limit too), capped at the tier's ceiling and at the Island's own `resource_limits.memory_mb`:
+
+```
+memory = min(required_ram_mb + max(256, required_ram_mb / 4), tier ceiling, resource_limits.memory_mb)
+```
+
+A Cargo that needs more than the lower of the tier's ceiling and `resource_limits.memory_mb` is refused before its image is pulled ("Not enough memory for this Cargo: ..."), instead of being killed for running out of memory. The Island advertises `container-memory` and reports `resource_limits.memory_mb` as `container_memory_mb` in its heartbeat, so the Coordinator only places Cargos that fit. A Cargo without `required_ram_mb` (or a Job from an older Coordinator) gets the tier's default, as before. An unknown tier gets `restricted`.
 
 ### Container Isolation
 

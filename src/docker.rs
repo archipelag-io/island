@@ -152,9 +152,14 @@ pub const DEFAULT_PIDS_LIMIT: i64 = 512;
 /// The limits of one sandbox tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SandboxTier {
-    /// Upper bound on the container's memory: the Island's own
-    /// `memory_mb` applies when it is lower
+    pub name: &'static str,
+    /// Most memory a Cargo of this tier may ask for (its `required_ram_mb`
+    /// plus headroom is capped here). The Island's own `memory_mb` applies
+    /// when it is lower.
     pub max_memory_mb: i64,
+    /// Memory for a Cargo that states no `required_ram_mb` (the limit every
+    /// Cargo of the tier got before Islands sized containers per Cargo)
+    pub default_memory_mb: i64,
     pub timeout_seconds: u64,
     /// CPU quota in microseconds per 100ms period (100000 = 1 CPU)
     pub cpu_quota: i64,
@@ -165,7 +170,9 @@ pub struct SandboxTier {
 
 impl SandboxTier {
     pub const RESTRICTED: Self = Self {
-        max_memory_mb: 256,
+        name: "restricted",
+        max_memory_mb: 4 * 1024,
+        default_memory_mb: 256,
         timeout_seconds: 60,
         cpu_quota: 100_000,
         pids_limit: 256,
@@ -173,7 +180,9 @@ impl SandboxTier {
         gpu: false,
     };
     pub const STANDARD: Self = Self {
-        max_memory_mb: 1024,
+        name: "standard",
+        max_memory_mb: 8 * 1024,
+        default_memory_mb: 1024,
         timeout_seconds: 300,
         cpu_quota: 200_000,
         pids_limit: 512,
@@ -181,7 +190,9 @@ impl SandboxTier {
         gpu: true,
     };
     pub const ELEVATED: Self = Self {
-        max_memory_mb: 8 * 1024,
+        name: "elevated",
+        max_memory_mb: 16 * 1024,
+        default_memory_mb: 8 * 1024,
         timeout_seconds: 600,
         cpu_quota: 400_000,
         pids_limit: 1024,
@@ -204,20 +215,69 @@ impl SandboxTier {
     }
 }
 
+/// Least memory added on top of a Cargo's `required_ram_mb`: the `/tmp`
+/// tmpfs (256 MB by default) and the page cache count against a
+/// container's memory limit too.
+pub const MIN_MEMORY_HEADROOM_MB: u64 = 256;
+
+/// Why a container Job is refused before its image is pulled: the Cargo
+/// needs more memory than its sandbox tier or this Island allows. The
+/// Coordinator only places a Cargo on an Island that advertises enough
+/// container memory, so this means the two disagree; it does not cost the
+/// Island Karma.
+pub const NOT_ENOUGH_MEMORY: &str = "Not enough memory for this Cargo";
+
+/// Memory limit in MB for a container Job.
+///
+/// With a `required_ram_mb` from the Coordinator:
+/// `min(required + max(256 MB, required / 4), tier ceiling, Island limit)`.
+/// A Cargo that needs more than the lower of its tier's ceiling and the
+/// Island's `resource_limits.memory_mb` is refused, rather than started and
+/// killed for running out of memory.
+///
+/// Without one (older Coordinators, Cargos that state none) the tier's
+/// default applies, capped by the Island's limit, as before. Without a tier,
+/// the Island's limit is the ceiling.
+pub fn container_memory_mb(
+    required_mb: Option<u64>,
+    tier: Option<&SandboxTier>,
+    island_limit_mb: u64,
+) -> std::result::Result<u64, String> {
+    let tier_max = tier.map_or(island_limit_mb, |t| t.max_memory_mb.max(0) as u64);
+    let ceiling = tier_max.min(island_limit_mb);
+    match required_mb.filter(|&mb| mb > 0) {
+        Some(required) if required > ceiling => Err(format!(
+            "{}: it needs {} MB, but this Island allows a {} container at most {} MB (sandbox tier ceiling {} MB, resource_limits.memory_mb {} MB)",
+            NOT_ENOUGH_MEMORY,
+            required,
+            tier.map_or("container", |t| t.name),
+            ceiling,
+            tier_max,
+            island_limit_mb
+        )),
+        Some(required) => {
+            let headroom = (required / 4).max(MIN_MEMORY_HEADROOM_MB);
+            Ok((required + headroom).min(ceiling))
+        }
+        None => Ok(tier.map_or(ceiling, |t| (t.default_memory_mb.max(0) as u64).min(ceiling))),
+    }
+}
+
 impl ContainerConfig {
     /// Apply the sandbox tier's limits.
     ///
-    /// | Tier | Memory (at most) | Timeout | CPUs | Processes | Network | GPU |
-    /// |------|------------------|---------|------|-----------|---------|-----|
-    /// | restricted | 256 MB | 60 s | 1 | 256 | none | no |
-    /// | standard | 1 GB | 300 s | 2 | 512 | none | if configured |
-    /// | elevated | 8 GB | 600 s | 4 | 1024 | yes | if configured |
+    /// | Tier | Memory (default / ceiling) | Timeout | CPUs | Processes | Network | GPU |
+    /// |------|----------------------------|---------|------|-----------|---------|-----|
+    /// | restricted | 256 MB / 4 GB | 60 s | 1 | 256 | none | no |
+    /// | standard | 1 GB / 8 GB | 300 s | 2 | 512 | none | if configured |
+    /// | elevated | 8 GB / 16 GB | 600 s | 4 | 1024 | yes | if configured |
     ///
-    /// The memory limit is the lower of the tier's and the Island's own
-    /// (`resource_limits.memory_mb`), so a tier never gives a container more
-    /// than the Island owner allows. Every tier runs under Docker's default
-    /// seccomp profile with all capabilities dropped (see
-    /// [`container_host_config`]).
+    /// The container's memory is sized for the Cargo beforehand (see
+    /// [`container_memory_mb`]); here it is only capped at the tier's
+    /// ceiling, so a tier never gives a container more than that, nor more
+    /// than the Island owner allows (`resource_limits.memory_mb`). Every
+    /// tier runs under Docker's default seccomp profile with all
+    /// capabilities dropped (see [`container_host_config`]).
     pub fn apply_sandbox_tier(&mut self) {
         let Some(name) = self.sandbox_tier.as_deref() else {
             return;
@@ -943,8 +1003,9 @@ mod tests {
 
     #[test]
     fn apply_sandbox_tier_restricted() {
+        // The default config carries the Island's 8 GB: capped at the ceiling
         let config = tiered("restricted");
-        assert_eq!(config.memory_bytes, Some(256 * MB));
+        assert_eq!(config.memory_bytes, Some(4 * 1024 * MB));
         assert_eq!(config.timeout_seconds, 60);
         assert!(config.network_disabled);
         assert!(config.gpu_devices.is_none(), "restricted tier strips GPU");
@@ -955,7 +1016,7 @@ mod tests {
     #[test]
     fn apply_sandbox_tier_standard() {
         let config = tiered("standard");
-        assert_eq!(config.memory_bytes, Some(1024 * MB));
+        assert_eq!(config.memory_bytes, Some(8 * 1024 * MB));
         assert_eq!(config.timeout_seconds, 300);
         assert!(config.network_disabled);
         assert!(config.gpu_devices.is_some());
@@ -984,14 +1045,109 @@ mod tests {
         config.apply_sandbox_tier();
         assert_eq!(config.memory_bytes, Some(2048 * MB));
 
-        // Without an Island limit the tier's applies
+        // Without a limit the tier's ceiling applies
         let mut config = ContainerConfig {
             sandbox_tier: Some("standard".to_string()),
             memory_bytes: None,
             ..Default::default()
         };
         config.apply_sandbox_tier();
-        assert_eq!(config.memory_bytes, Some(1024 * MB));
+        assert_eq!(config.memory_bytes, Some(8 * 1024 * MB));
+    }
+
+    // ── container_memory_mb ────────────────────────────────────────
+
+    #[test]
+    fn memory_is_the_cargos_need_plus_headroom() {
+        let restricted = SandboxTier::RESTRICTED;
+        // At least 256 MB of headroom
+        assert_eq!(
+            container_memory_mb(Some(512), Some(&restricted), 8192),
+            Ok(768)
+        );
+        assert_eq!(
+            container_memory_mb(Some(256), Some(&restricted), 8192),
+            Ok(512)
+        );
+        // A quarter for larger Cargos (ocr: 2048 MB)
+        assert_eq!(
+            container_memory_mb(Some(2048), Some(&restricted), 8192),
+            Ok(2560)
+        );
+        // Capped at the tier's ceiling (video Cargos: 4096 MB)
+        assert_eq!(
+            container_memory_mb(Some(4096), Some(&restricted), 8192),
+            Ok(4096)
+        );
+        let elevated = SandboxTier::ELEVATED;
+        assert_eq!(
+            container_memory_mb(Some(8192), Some(&elevated), 32768),
+            Ok(10240)
+        );
+    }
+
+    #[test]
+    fn memory_never_exceeds_the_islands_limit() {
+        let elevated = SandboxTier::ELEVATED;
+        assert_eq!(
+            container_memory_mb(Some(3000), Some(&elevated), 3072),
+            Ok(3072)
+        );
+        assert_eq!(container_memory_mb(None, Some(&elevated), 2048), Ok(2048));
+        assert_eq!(container_memory_mb(Some(1000), None, 1100), Ok(1100));
+    }
+
+    #[test]
+    fn a_cargo_needing_more_than_allowed_is_refused() {
+        let restricted = SandboxTier::RESTRICTED;
+        let err = container_memory_mb(Some(6144), Some(&restricted), 16384).unwrap_err();
+        assert!(err.starts_with(NOT_ENOUGH_MEMORY), "{err}");
+        assert!(err.contains("6144 MB"), "{err}");
+        assert!(err.contains("restricted"), "{err}");
+        assert!(err.contains("4096 MB"), "{err}");
+
+        // The Island owner's limit is lower than the tier's ceiling
+        let err = container_memory_mb(Some(4096), Some(&restricted), 2048).unwrap_err();
+        assert!(err.contains("at most 2048 MB"), "{err}");
+        assert!(container_memory_mb(Some(9000), None, 8192).is_err());
+    }
+
+    #[test]
+    fn without_a_need_the_tier_default_applies() {
+        // Older Coordinators send no required_ram_mb: limits as before
+        assert_eq!(
+            container_memory_mb(None, Some(&SandboxTier::RESTRICTED), 8192),
+            Ok(256)
+        );
+        assert_eq!(
+            container_memory_mb(None, Some(&SandboxTier::STANDARD), 8192),
+            Ok(1024)
+        );
+        assert_eq!(
+            container_memory_mb(None, Some(&SandboxTier::ELEVATED), 8192),
+            Ok(8192)
+        );
+        assert_eq!(
+            container_memory_mb(Some(0), Some(&SandboxTier::STANDARD), 8192),
+            Ok(1024)
+        );
+        assert_eq!(container_memory_mb(None, None, 8192), Ok(8192));
+    }
+
+    #[test]
+    fn tier_ceilings_cover_their_defaults() {
+        for tier in [
+            SandboxTier::RESTRICTED,
+            SandboxTier::STANDARD,
+            SandboxTier::ELEVATED,
+        ] {
+            assert!(
+                tier.default_memory_mb <= tier.max_memory_mb,
+                "{}",
+                tier.name
+            );
+            assert_eq!(SandboxTier::named(tier.name), tier);
+        }
     }
 
     #[test]
