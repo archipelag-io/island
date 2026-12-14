@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- With Docker, the Island advertises `container-large-input`: it writes a container's input while the container runs (see Fixed), so the Coordinator sends it container Jobs with inputs over 256 KB (tool Cargos' files, up to 6 MB). Islands without the tag only get smaller inputs
+
 ### Fixed
 - A container Cargo's input of more than a few hundred KB (a tool Cargo's files, base64 in the input) no longer hangs the Job until it times out. The Island wrote all of the input to the container's stdin before starting the container, but Docker only buffers a few hundred KB for a container that has not started; the input is now written while the container runs
 

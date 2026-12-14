@@ -6,7 +6,10 @@ use crate::cache::CacheManager;
 use crate::config::{AgentConfig, CapabilityOverrides};
 use crate::container_output::{ContainerJobOutput, Publish};
 use crate::docker::{self, ContainerConfig, ContainerOutput};
-use crate::messages::{WorkloadOutput, MEMORY_CONTAINER_RUNTIME, RESULT_CONTAINER_RUNTIME};
+use crate::messages::{
+    WorkloadOutput, LARGE_INPUT_CONTAINER_RUNTIME, MEMORY_CONTAINER_RUNTIME,
+    RESULT_CONTAINER_RUNTIME,
+};
 use crate::metrics::collect_system_metrics;
 use crate::metrics::gpu::bandwidth_for_gpu;
 use crate::metrics::gpu::GpuMetricsCollector;
@@ -1767,6 +1770,10 @@ pub(crate) fn apply_capability_overrides(
 ///   Cargo's `required_ram_mb` (up to the tier's ceiling and the Island's
 ///   `container_memory_mb`). Older Islands give a whole tier one limit, so
 ///   the Coordinator sends a Cargo that needs more than that only here.
+/// - `container-large-input`: with Docker, it writes a container's input
+///   while the container runs, so inputs of several MB (a tool Cargo's files)
+///   arrive whole. Older Islands hang on an input over a few hundred KB, so
+///   the Coordinator sends a Job with an input over 256 KB only here.
 ///
 /// An Island that requires signatures on every container Job
 /// (`require_signature`) stops advertising plain `container`, so it is not
@@ -1784,6 +1791,7 @@ fn advertise_container_capabilities(
         runtimes.push(DIGEST_CONTAINER_RUNTIME.to_string());
         runtimes.push(RESULT_CONTAINER_RUNTIME.to_string());
         runtimes.push(MEMORY_CONTAINER_RUNTIME.to_string());
+        runtimes.push(LARGE_INPUT_CONTAINER_RUNTIME.to_string());
     }
     if docker_available && can_verify {
         runtimes.push(SIGNED_CONTAINER_RUNTIME.to_string());
@@ -2159,6 +2167,7 @@ mod tests {
                 "container-digest",
                 "container-result",
                 "container-memory",
+                "container-large-input",
                 "container-signed"
             ]
         );
@@ -2169,7 +2178,8 @@ mod tests {
                 "container",
                 "container-digest",
                 "container-result",
-                "container-memory"
+                "container-memory",
+                "container-large-input"
             ]
         );
         assert_eq!(advertised(false, true, false), ["wasm", "container"]);
@@ -2181,6 +2191,7 @@ mod tests {
                 "container-digest",
                 "container-result",
                 "container-memory",
+                "container-large-input",
                 "container-signed"
             ]
         );
@@ -2190,7 +2201,8 @@ mod tests {
                 "wasm",
                 "container-digest",
                 "container-result",
-                "container-memory"
+                "container-memory",
+                "container-large-input"
             ]
         );
     }
