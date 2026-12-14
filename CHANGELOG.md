@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-14
+
 ### Added
 - With Docker, the Island advertises `container-large-input`: it writes a container's input while the container runs (see Fixed), so the Coordinator sends it container Jobs with inputs over 256 KB (tool Cargos' files, up to 6 MB). Islands without the tag only get smaller inputs
 
