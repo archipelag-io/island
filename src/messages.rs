@@ -42,6 +42,13 @@ pub const RESULT_CONTAINER_RUNTIME: &str = "container-result";
 /// sends a Cargo that needs more than that only to Islands with this tag.
 pub const MEMORY_CONTAINER_RUNTIME: &str = "container-memory";
 
+/// Runtime tag an Island advertises when it writes a container's input while
+/// the container runs. Older Islands write all of it before starting the
+/// container, which hangs for an input over a few hundred KB, so the
+/// Coordinator sends a container Job with an input over 256 KB only to
+/// Islands with this tag.
+pub const LARGE_INPUT_CONTAINER_RUNTIME: &str = "container-large-input";
+
 /// Start of a Job error for a result the Coordinator never acknowledged
 /// (see `result_delivery`).
 pub const RESULT_NOT_ACKNOWLEDGED: &str = "Result not acknowledged by the Coordinator";

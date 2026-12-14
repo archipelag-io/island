@@ -203,6 +203,8 @@ memory = min(required_ram_mb + max(256, required_ram_mb / 4), tier ceiling, reso
 
 A Cargo that needs more than the lower of the tier's ceiling and `resource_limits.memory_mb` is refused before its image is pulled ("Not enough memory for this Cargo: ..."), instead of being killed for running out of memory. The Island advertises `container-memory` and reports `resource_limits.memory_mb` as `container_memory_mb` in its heartbeat, so the Coordinator only places Cargos that fit. A Cargo without `required_ram_mb` (or a Job from an older Coordinator) gets the tier's default, as before. An unknown tier gets `restricted`.
 
+A container's input (JSON on stdin; a tool Cargo's files are base64 inside it) is written while the container runs, so inputs of several MB arrive whole. The Island advertises `container-large-input` for this, and the Coordinator sends a container Job with an input over 256 KB only to Islands with the tag.
+
 ### Container Isolation
 
 - Read-only root filesystem (tmpfs `/tmp` for writable space)
