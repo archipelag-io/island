@@ -577,30 +577,36 @@ async fn run_created_container(
         ..Default::default()
     };
 
-    let mut attached = docker
+    let attached = docker
         .attach_container(container_id, Some(attach_options))
         .await
         .context("Failed to attach to container")?;
 
-    // Send input to stdin BEFORE starting the container.
-    // This ensures the data is in the pipe buffer when the container process starts reading.
-    use tokio::io::AsyncWriteExt;
+    // Write the input to stdin while the container runs. Docker holds stdin
+    // only in socket buffers (a few hundred KB) until the container starts,
+    // so writing all of a large input (a tool Cargo's files, several MB)
+    // before starting it would never finish. The writer starts first, so a
+    // small input is already waiting when the process starts reading.
+    let input = config.input.clone();
+    let mut stdin = attached.input;
+    let writer = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        stdin.write_all(input.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.shutdown().await
+    });
     debug!("Sending input to container: {} bytes", config.input.len());
-    attached
-        .input
-        .write_all(config.input.as_bytes())
-        .await
-        .context("Failed to write to container stdin")?;
-    attached.input.write_all(b"\n").await?;
-    attached.input.shutdown().await?;
-    debug!("Input sent and stdin closed");
 
-    // Start container (input is already in the pipe buffer)
+    // Start container
     debug!("Starting container: {}", container_name);
-    docker
+    if let Err(e) = docker
         .start_container(container_id, None::<StartContainerOptions<String>>)
         .await
-        .context("Failed to start container")?;
+    {
+        writer.abort();
+        return Err(e).context("Failed to start container");
+    }
+    let mut attached_output = attached.output;
 
     // Run container with timeout
     let run_result = timeout(timeout_duration, async {
@@ -609,7 +615,7 @@ async fn run_created_container(
         // (dropping such a frame would cut a result line in two).
         let mut stdout_text = Utf8Stream::default();
         let mut stderr_text = Utf8Stream::default();
-        while let Some(output) = attached.output.next().await {
+        while let Some(output) = attached_output.next().await {
             match output {
                 Ok(LogOutput::StdOut { message }) => {
                     let text = stdout_text.decode(&message);
@@ -656,6 +662,19 @@ async fn run_created_container(
         }
     })
     .await;
+
+    // The container has exited or timed out: its stdin is of no more use. A
+    // Cargo that exits without reading all of it fails the write, which is
+    // not an error of its own (the exit code says what happened).
+    if writer.is_finished() {
+        match writer.await {
+            Ok(Ok(())) => debug!("Input sent and stdin closed"),
+            Ok(Err(e)) => debug!("Container did not read all of its input: {}", e),
+            Err(e) => debug!("Input writer stopped: {}", e),
+        }
+    } else {
+        writer.abort();
+    }
 
     let exit_code = match run_result {
         Ok(code) => {
@@ -1222,5 +1241,50 @@ mod tests {
         assert!(container_host_config(&tiered("restricted"))
             .device_requests
             .is_none());
+    }
+}
+
+/// Needs Docker (`cargo test --features gguf -- --ignored large_input`):
+/// an input of several MB reaches the container whole.
+#[cfg(test)]
+mod large_input_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon"]
+    async fn large_input_reaches_the_container() {
+        let docker = connect().await.unwrap();
+        let image = "alpine:3.20";
+        let mut pull = docker.create_image(
+            Some(bollard::image::CreateImageOptions {
+                from_image: image,
+                ..Default::default()
+            }),
+            None,
+            None,
+        );
+        while let Some(step) = pull.next().await {
+            step.unwrap();
+        }
+        // alpine's shell reads its script from stdin: a 6 MB comment line,
+        // then a command that prints a line
+        let input = format!("#{}\necho done", "A".repeat(6 * 1024 * 1024));
+        let config = ContainerConfig {
+            image: image.into(),
+            input,
+            timeout_seconds: 60,
+            memory_bytes: Some(256 * 1024 * 1024),
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(100);
+        let code = run_container_streaming(&docker, config, tx).await.unwrap();
+        let mut stdout = String::new();
+        while let Ok(output) = rx.try_recv() {
+            if let ContainerOutput::Stdout(text) = output {
+                stdout.push_str(&text);
+            }
+        }
+        assert_eq!(code, 0);
+        assert_eq!(stdout.trim(), "done");
     }
 }
