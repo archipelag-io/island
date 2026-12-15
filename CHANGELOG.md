@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `resource_limits.network_disabled` is now a ceiling that a Job's sandbox tier cannot lift. Before, a Job with the `elevated` tier ran with Docker's default bridge network (no egress filter) even on an Island whose owner had disabled container network, which is the default. Now a container has network only when the Island owner set `network_disabled = false` and the tier allows it; a tier can take network away, never grant it. A Job whose tier asks for network on an Island that disallows it still runs, without network, and the Island logs it. The default is unchanged (`network_disabled = true`, no container network), so Islands on the default config never give a container network. Tool Cargos run on `restricted` (no network) and are unaffected
+
 ## [0.12.0] - 2026-12-14
 
 ### Added

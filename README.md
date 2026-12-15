@@ -63,7 +63,7 @@ memory_mb = 8192                         # Memory limit (default: 8GB)
 read_only_rootfs = true                  # Read-only filesystem
 tmpfs_size_mb = 256                      # /tmp writable size
 cpu_percent = 200                        # CPU quota (optional)
-network_disabled = true                  # Network isolation (default: true)
+network_disabled = true                  # No container network (default: true); a sandbox tier cannot override it
 
 [cache]
 enable_preload = false                   # Pre-pull images on startup
@@ -193,7 +193,9 @@ The Island prefers JetStream pull consumers for reliable job delivery:
 |------|---------------------------|---------|------|-----------|---------|-----|
 | `restricted` | 256 MB / 4 GB | 60s | 1 | 256 | Disabled | No |
 | `standard` | 1 GB / 8 GB | 300s | 2 | 512 | Disabled | Yes |
-| `elevated` | 8 GB / 16 GB | 600s | 4 | 1024 | Allowed | Yes |
+| `elevated` | 8 GB / 16 GB | 600s | 4 | 1024 | Only if `network_disabled = false` | Yes |
+
+Network is off for every tier unless the Island owner sets `resource_limits.network_disabled = false` (the default is `true`). The owner's setting is a ceiling: a tier can take network away, never grant it. With network allowed, an `elevated` container uses Docker's default bridge with no egress filter, so leave it disabled unless you accept that. A Job whose tier asks for network on an Island that disallows it runs without network.
 
 A container's memory is sized for its Cargo: the Cargo's `required_ram_mb` (sent by the Coordinator) plus headroom of a quarter, at least 256 MB (the `/tmp` tmpfs and the page cache count against the limit too), capped at the tier's ceiling and at the Island's own `resource_limits.memory_mb`:
 
