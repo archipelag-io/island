@@ -263,6 +263,15 @@ pub fn container_memory_mb(
     }
 }
 
+/// Whether a container of this tier runs without network.
+///
+/// The Island owner's setting (`resource_limits.network_disabled`, true by
+/// default) is a ceiling: a tier may remove network, never add it. Network
+/// is on only when the owner allows it and the tier allows it.
+pub fn effective_network_disabled(operator_disabled: bool, tier: &SandboxTier) -> bool {
+    operator_disabled || !tier.network
+}
+
 impl ContainerConfig {
     /// Apply the sandbox tier's limits.
     ///
@@ -270,7 +279,11 @@ impl ContainerConfig {
     /// |------|----------------------------|---------|------|-----------|---------|-----|
     /// | restricted | 256 MB / 4 GB | 60 s | 1 | 256 | none | no |
     /// | standard | 1 GB / 8 GB | 300 s | 2 | 512 | none | if configured |
-    /// | elevated | 8 GB / 16 GB | 600 s | 4 | 1024 | yes | if configured |
+    /// | elevated | 8 GB / 16 GB | 600 s | 4 | 1024 | if configured | if configured |
+    ///
+    /// The Island owner's `resource_limits.network_disabled` is a ceiling: a
+    /// tier can take network away, never grant it (see
+    /// [`effective_network_disabled`]).
     ///
     /// The container's memory is sized for the Cargo beforehand (see
     /// [`container_memory_mb`]); here it is only capped at the tier's
@@ -288,7 +301,13 @@ impl ContainerConfig {
         self.timeout_seconds = tier.timeout_seconds;
         self.cpu_quota = Some(tier.cpu_quota);
         self.pids_limit = tier.pids_limit;
-        self.network_disabled = !tier.network;
+        if tier.network && self.network_disabled {
+            info!(
+                "Sandbox tier {:?} allows network, but this Island disables container network (resource_limits.network_disabled); the Job runs without network",
+                tier.name
+            );
+        }
+        self.network_disabled = effective_network_disabled(self.network_disabled, &tier);
         if !tier.gpu {
             self.gpu_devices = None;
         }
@@ -305,7 +324,8 @@ impl ContainerConfig {
 ///   the container holds that capability, so they stay blocked too.
 /// - `no-new-privileges`: setuid binaries cannot raise privileges.
 /// - Process, memory (no extra swap) and CPU limits; network `none` unless
-///   the tier allows it; read-only root filesystem when configured.
+///   both the Island owner and the tier allow it; read-only root filesystem
+///   when configured.
 pub(crate) fn container_host_config(config: &ContainerConfig) -> HostConfig {
     // GPU access (only if devices are actually specified)
     let device_requests = config.gpu_devices.as_ref().and_then(|devices| {
@@ -1048,7 +1068,10 @@ mod tests {
         let config = tiered("elevated");
         assert_eq!(config.memory_bytes, Some(8 * 1024 * MB));
         assert_eq!(config.timeout_seconds, 600);
-        assert!(!config.network_disabled, "elevated tier allows network");
+        assert!(
+            config.network_disabled,
+            "the Island's default disables network, whatever the tier"
+        );
         assert!(config.gpu_devices.is_some());
         assert_eq!(config.cpu_quota, Some(400_000));
         assert_eq!(config.pids_limit, 1024);
@@ -1217,19 +1240,86 @@ mod tests {
         }
     }
 
+    /// A config as the Island builds it, with the owner's network setting,
+    /// after the tier is applied.
+    fn tiered_with_network(tier: &str, operator_disabled: bool) -> ContainerConfig {
+        let mut config = ContainerConfig {
+            sandbox_tier: Some(tier.to_string()),
+            network_disabled: operator_disabled,
+            ..Default::default()
+        };
+        config.apply_sandbox_tier();
+        config
+    }
+
     #[test]
-    fn only_the_elevated_tier_has_network() {
+    fn the_islands_network_setting_is_a_ceiling_for_every_tier() {
+        // (tier, operator network_disabled, effective network_disabled)
+        let matrix = [
+            ("restricted", true, true),
+            ("restricted", false, true),
+            ("standard", true, true),
+            ("standard", false, true),
+            ("elevated", true, true),
+            ("elevated", false, false),
+            ("unknown", true, true),
+            ("unknown", false, true),
+        ];
+        for (tier, operator_disabled, expected) in matrix {
+            let config = tiered_with_network(tier, operator_disabled);
+            assert_eq!(
+                config.network_disabled, expected,
+                "tier {tier}, operator network_disabled {operator_disabled}"
+            );
+            assert_eq!(
+                effective_network_disabled(operator_disabled, &SandboxTier::named(tier)),
+                expected,
+                "tier {tier}, operator network_disabled {operator_disabled}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_network_is_network_mode_none() {
+        for tier in ["restricted", "standard", "elevated", "unknown"] {
+            for operator_disabled in [true, false] {
+                let config = tiered_with_network(tier, operator_disabled);
+                let mode = container_host_config(&config).network_mode;
+                if config.network_disabled {
+                    assert_eq!(
+                        mode,
+                        Some("none".to_string()),
+                        "tier {tier}, operator network_disabled {operator_disabled}"
+                    );
+                } else {
+                    assert_eq!(mode, None, "tier {tier}");
+                }
+            }
+        }
+        // Without a tier the owner's setting applies as is
+        for operator_disabled in [true, false] {
+            let config = ContainerConfig {
+                sandbox_tier: None,
+                network_disabled: operator_disabled,
+                ..Default::default()
+            };
+            assert_eq!(
+                container_host_config(&config).network_mode.is_some(),
+                operator_disabled
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_elevated_tier_has_network_and_only_when_the_island_allows_it() {
         assert_eq!(
-            container_host_config(&tiered("restricted")).network_mode,
-            Some("none".to_string())
-        );
-        assert_eq!(
-            container_host_config(&tiered("standard")).network_mode,
-            Some("none".to_string())
+            container_host_config(&tiered_with_network("elevated", false)).network_mode,
+            None
         );
         assert_eq!(
             container_host_config(&tiered("elevated")).network_mode,
-            None
+            Some("none".to_string()),
+            "the Island's default (network_disabled = true) wins over the tier"
         );
     }
 

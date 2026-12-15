@@ -72,7 +72,10 @@ tmpfs_size_mb = 256
 # cpu_percent = 100
 
 # Disable network access for containers (default: true)
-# When true, containers run with network_mode: "none"
+# When true, containers run with network_mode: "none", whatever sandbox tier
+# a Job names. This is a ceiling: a tier can take network away, never grant
+# it. Setting false gives network (Docker's default bridge, no egress filter)
+# only to Jobs of a tier that allows it (elevated).
 network_disabled = true
 
 # =============================================================================
