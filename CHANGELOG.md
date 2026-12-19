@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-19
+
 ### Fixed
 - The regular Linux x86_64 build starts on Ubuntu 22.04 and Debian 12 again. It was built on a newer Ubuntu and needed glibc 2.38; it is now built on 22.04 (glibc 2.35), like the aarch64 build, and the release fails if a Linux binary needs more
 - The installer no longer says "Docker: ready" on Linux when Docker is missing, and no longer downloads `crun`, which the Island does not use. Without Docker, container Cargos are skipped, and the installer now says so. When the binary does not start, it prints the reason
