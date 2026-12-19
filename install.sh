@@ -197,7 +197,11 @@ verify_binary() {
                 warn "Binary may still be blocked. Open System Settings > Privacy & Security to allow it."
             fi
         else
-            error "Binary failed to run. Try downloading manually from: https://github.com/${REPO}/releases"
+            REASON=$("$BIN_DIR/$BINARY_NAME" --help 2>&1 | head -1) || true
+            case "$REASON" in
+                *GLIBC*) error "This build needs a newer Linux (newer glibc) than this one. Reason: $REASON" ;;
+                *)       error "Binary failed to run: $REASON" ;;
+            esac
         fi
     fi
 }
@@ -244,36 +248,16 @@ setup_docker_macos() {
 }
 
 setup_docker_linux() {
-    # On Linux, we bundle crun (lightweight OCI runtime) — no Docker needed
-    info "Setting up bundled container runtime (crun)..."
-
-    # Map architecture for crun binary name
-    case "$ARCH_NAME" in
-        x86_64)   CRUN_PLATFORM="linux-x86_64" ;;
-        aarch64)  CRUN_PLATFORM="linux-aarch64" ;;
-        *)        warn "No bundled crun for $ARCH_NAME"; DOCKER_AVAILABLE=false; return ;;
-    esac
-
-    CRUN_URL="https://github.com/${REPO}/releases/download/v${VERSION}/crun-${CRUN_PLATFORM}"
-    CRUN_PATH="$BIN_DIR/crun"
-
-    if [ -f "$CRUN_PATH" ]; then
-        info "crun already installed"
-        DOCKER_AVAILABLE=true
-        return
-    fi
-
-    info "Downloading crun for ${CRUN_PLATFORM}..."
-    if curl -fsSL -o "$CRUN_PATH" "$CRUN_URL"; then
-        verify_checksum "$CRUN_PATH" "crun-${CRUN_PLATFORM}"
-        chmod +x "$CRUN_PATH"
-        info "crun installed to $CRUN_PATH"
-        DOCKER_AVAILABLE=true
+    # Docker is optional: chat models and WASM Cargos run without it.
+    # Never install or start anything unasked.
+    if command -v docker >/dev/null 2>&1; then
+        info "Docker is installed, but this user can't reach it, so container Cargos are skipped. Chat models still run."
+        info "Start Docker, or see https://docs.docker.com/engine/install/linux-postinstall/"
     else
-        warn "Failed to download crun. Container workloads won't be available."
-        warn "The Island will still run WASM workloads."
-        DOCKER_AVAILABLE=false
+        info "Docker isn't installed, so container Cargos are skipped. Chat models still run."
+        info "To add Docker later: https://docs.docker.com/engine/install/"
     fi
+    DOCKER_AVAILABLE=false
 }
 
 # Create default config if none exists
