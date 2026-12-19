@@ -75,11 +75,12 @@ pub fn select_starter_models(
         return models;
     }
 
-    // Small tier: 2-8 GB RAM — smallest public LLM
+    // Small tier: 2-8 GB RAM — the smallest chat Cargo desktop Islands get Jobs for
     #[cfg(feature = "gguf")]
     models.push(PreloadEntry {
-        uri: "hf://TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF".into(),
-        name: "TinyLlama 1.1B Chat (GGUF, 670MB)".into(),
+        // Must match the Cargo's model_url exactly, or Jobs miss the cache.
+        uri: "hf://unsloth/Qwen3.5-0.8B-GGUF".into(),
+        name: "Qwen3.5-0.8B (GGUF, 530MB)".into(),
         min_ram_mb: 2048,
         min_vram_mb: 0,
         runtime: "llmcpp",
@@ -233,9 +234,12 @@ mod tests {
     #[test]
     fn test_small_tier_gets_small_model() {
         let models = select_starter_models(4096, None, &default_config());
-        // Should have at least one model (TinyLlama) if gguf feature is on
+        // The gguf-qwen3.5-0.8b Cargo's model; TinyLlama is only in mobile and
+        // browser Cargos, so a desktop Island never got a Job for it
         #[cfg(feature = "gguf")]
-        assert!(models.iter().any(|m| m.uri.contains("TinyLlama")));
+        assert!(models
+            .iter()
+            .any(|m| m.uri == "hf://unsloth/Qwen3.5-0.8B-GGUF"));
         #[cfg(not(feature = "gguf"))]
         assert!(models.iter().all(|m| m.runtime != "llmcpp"));
     }
