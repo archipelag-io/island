@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.3] - 2026-12-19
+
 ### Changed
 - The starter model on Islands with more than 2 GB of RAM is Qwen3.5-0.8B (530 MB) instead of TinyLlama (670 MB). Only mobile and browser Cargos use TinyLlama, so the downloaded file was never used for a Job. An existing Island with `preload.enabled` downloads the new model at its next start after the update; the old file is removed when the cache needs the space
 
