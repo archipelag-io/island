@@ -48,6 +48,7 @@ use llama_cpp_2::token::LlamaToken;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{watch, RwLock};
 use tracing::{info, warn};
@@ -463,6 +464,38 @@ fn preserved_token_ids(model: &LlamaModel, preserved: &[String]) -> HashSet<Llam
         .collect()
 }
 
+/// Jobs generating right now
+static GENERATING: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one Job in [`GENERATING`] until dropped
+struct Generating;
+
+impl Generating {
+    /// Registers a Job; returns it with the number now generating
+    fn start() -> (Self, usize) {
+        (Self, GENERATING.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+}
+
+impl Drop for Generating {
+    fn drop(&mut self) {
+        GENERATING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// CPU threads for one Job when `jobs` generate on `cores`.
+///
+/// llama.cpp's threads busy-wait for each other, so more threads than cores
+/// make it many times slower, not faster. Its default of 4 is the maximum.
+fn threads_per_job(cores: usize, jobs: usize) -> i32 {
+    (cores / jobs.max(1)).clamp(1, 4) as i32
+}
+
+/// Cores this process may use: container limits count, hyper-threads do not
+fn usable_cores() -> usize {
+    num_cpus::get().min(num_cpus::get_physical())
+}
+
 fn generate(
     model_path: &Path,
     context_size: u32,
@@ -519,7 +552,11 @@ fn generate(
     }
     let max_tokens = sampling.max_tokens.min(n_ctx - tokens.len());
 
+    let (_generating, jobs) = Generating::start();
+    let threads = threads_per_job(usable_cores(), jobs);
     let ctx_params = LlamaContextParams::default()
+        .with_n_threads(threads)
+        .with_n_threads_batch(threads)
         .with_n_ctx(std::num::NonZeroU32::new(context_size))
         .with_n_batch(PROMPT_BATCH as u32);
     let mut ctx = model
@@ -737,6 +774,16 @@ pub fn extract_prompt(input: &serde_json::Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threads_never_exceed_the_cores() {
+        assert_eq!(threads_per_job(1, 1), 1);
+        assert_eq!(threads_per_job(2, 1), 2);
+        assert_eq!(threads_per_job(2, 2), 1);
+        assert_eq!(threads_per_job(2, 5), 1);
+        assert_eq!(threads_per_job(6, 2), 3);
+        assert_eq!(threads_per_job(12, 1), 4);
+    }
 
     /// Run a generation against a real model. Set ISLAND_TEST_GGUF to a
     /// tool-capable chat model (e.g. Qwen3-0.6B-Q8_0.gguf) and run with

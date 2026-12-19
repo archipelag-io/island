@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Model Jobs that take longer than a minute are no longer failed by the Coordinator with "Island stopped responding" while the Island is still working. Only WASM and container Jobs renewed their lease; now every Job does, including while its model downloads
+- Model Jobs are many times faster on Islands with fewer than 4 cores, or when several run at once. Each Job always used 4 threads, and more threads than cores slow each other down. Threads are now the cores shared by the running Jobs, at most 4 each. On a 2-core Linux Island, a 49-token answer took 124 s before and a similar one 3.5 s now
+
 ## [0.12.3] - 2026-12-19
 
 ### Changed
