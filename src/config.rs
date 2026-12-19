@@ -174,8 +174,8 @@ pub struct HostConfig {
     /// Geographic region (e.g., "us-west-2", "eu-central-1")
     pub region: Option<String>,
 
-    /// Human-readable name for this Island
-    #[allow(dead_code)]
+    /// Human-readable name for this Island. Sent at registration; only the
+    /// owner and the Archipelag.io team see it.
     pub name: Option<String>,
 
     /// Override auto-detected hardware capabilities

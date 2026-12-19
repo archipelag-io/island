@@ -7,7 +7,7 @@
 # =============================================================================
 
 [host]
-# Human-readable name shown in the coordinator dashboard
+# Name in your Islands list. Only you and the Archipelag.io team see it
 name = "my-gaming-rig"
 
 # Geographic region for placement (e.g., "us-east", "eu-west", "ap-southeast")

@@ -81,6 +81,9 @@ pub struct RegisterHost {
     pub host_id: String,
     pub capabilities: HostCapabilities,
     pub version: String,
+    /// The name from the config file, shown only to the owner and the team
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Heartbeat message (basic — retained as fallback; enhanced heartbeat is preferred)
@@ -591,11 +594,16 @@ impl NatsAgent {
     }
 
     /// Register this Island with the coordinator
-    pub async fn register(&self, capabilities: HostCapabilities) -> Result<()> {
+    pub async fn register(
+        &self,
+        capabilities: HostCapabilities,
+        name: Option<String>,
+    ) -> Result<()> {
         let msg = RegisterHost {
             host_id: self.host_id.clone(),
             capabilities,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            name,
         };
 
         let payload = serde_json::to_vec(&msg).context("Failed to serialize registration")?;
@@ -1949,6 +1957,7 @@ mod tests {
                 region: Some("us-east".to_string()),
             },
             version: "0.1.0".to_string(),
+            name: Some("studio-mac".to_string()),
         };
         let json_str = serde_json::to_string(&msg).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
@@ -1959,6 +1968,7 @@ mod tests {
         assert_eq!(v["capabilities"]["ram_mb"], 65536);
         assert_eq!(v["capabilities"]["region"], "us-east");
         assert_eq!(v["version"], "0.1.0");
+        assert_eq!(v["name"], "studio-mac");
     }
 
     #[test]
