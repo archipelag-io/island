@@ -936,6 +936,63 @@ async fn execute_job(
     // Notify started
     nats.publish_status(job_id, "started", None).await?;
 
+    // Every runtime runs under one lease keeper: a Job whose lease runs out is
+    // failed by the Coordinator ("Island stopped responding")
+    keep_renewing(
+        Box::pin(run_job(
+            docker,
+            nats,
+            config,
+            state,
+            cache,
+            signature_verifier,
+            registry_allowlist,
+            &job,
+            cancel_rx,
+        )),
+        Duration::from_secs(LEASE_RENEWAL_INTERVAL_SECS),
+        || async {
+            if let Err(e) = nats.renew_lease(job_id, LEASE_EXTENSION_SECS).await {
+                // The Job goes on; the Coordinator handles an expired lease
+                warn!("Failed to renew lease for job {}: {}", job_id, e);
+            }
+        },
+    )
+    .await
+}
+
+/// Runs `work` to its end, calling `renew` every `interval` until then.
+async fn keep_renewing<W, R, F>(mut work: W, interval: Duration, renew: R) -> W::Output
+where
+    W: std::future::Future + Unpin,
+    R: Fn() -> F,
+    F: std::future::Future<Output = ()>,
+{
+    let mut ticks = tokio::time::interval(interval);
+    ticks.tick().await; // The first tick is immediate; the lease is fresh
+    loop {
+        select! {
+            result = &mut work => return result,
+            _ = ticks.tick() => renew().await,
+        }
+    }
+}
+
+/// Runs a started Job with the runtime it asks for
+#[allow(clippy::too_many_arguments)]
+async fn run_job(
+    docker: &Option<Docker>,
+    nats: &NatsAgent,
+    config: &AgentConfig,
+    state: &Arc<RwLock<StateManager>>,
+    cache: &Arc<CacheManager>,
+    signature_verifier: &Arc<SignatureVerifier>,
+    registry_allowlist: &Arc<RegistryAllowlist>,
+    job: &AssignJob,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let job_id = &job.job_id;
+
     // Check for pipeline config first — pipeline jobs bypass normal runtime dispatch
     #[cfg(feature = "pipeline")]
     if let Some(ref pc_value) = job.pipeline_config {
@@ -944,7 +1001,7 @@ async fn execute_job(
                 return crate::pipeline::execute_pipeline_job(
                     nats,
                     state,
-                    &job,
+                    job,
                     pipeline_config,
                     cancel_rx,
                 )
@@ -967,7 +1024,7 @@ async fn execute_job(
                 return crate::expert::execute_expert_job(
                     nats,
                     state,
-                    &job,
+                    job,
                     expert_config,
                     cancel_rx,
                 )
@@ -990,7 +1047,7 @@ async fn execute_job(
                 return crate::speculative::execute_speculative_job(
                     nats,
                     state,
-                    &job,
+                    job,
                     spec_config,
                     cancel_rx,
                 )
@@ -1013,7 +1070,7 @@ async fn execute_job(
                 return crate::training::execute_training_job(
                     nats,
                     state,
-                    &job,
+                    job,
                     training_config,
                     cancel_rx,
                 )
@@ -1033,7 +1090,7 @@ async fn execute_job(
     if let Some(ref exo_value) = job.exo_config {
         match serde_json::from_value::<crate::exo::ExoConfig>(exo_value.clone()) {
             Ok(exo_config) => {
-                return crate::exo::execute_exo_job(nats, state, &job, exo_config, cancel_rx).await;
+                return crate::exo::execute_exo_job(nats, state, job, exo_config, cancel_rx).await;
             }
             Err(e) => {
                 tracing::error!(
@@ -1046,14 +1103,14 @@ async fn execute_job(
 
     // Route based on runtime type
     match job.runtime_type.as_str() {
-        "wasm" => execute_wasm_job(nats, state, &job, cancel_rx).await,
+        "wasm" => execute_wasm_job(nats, state, job, cancel_rx).await,
         #[cfg(feature = "onnx")]
-        "onnx" => crate::onnx::execute_onnx_job(nats, state, &job, cancel_rx).await,
+        "onnx" => crate::onnx::execute_onnx_job(nats, state, job, cancel_rx).await,
         #[cfg(feature = "gguf")]
-        "llmcpp" => crate::gguf::execute_gguf_job(nats, state, config, &job, cancel_rx).await,
+        "llmcpp" => crate::gguf::execute_gguf_job(nats, state, config, job, cancel_rx).await,
         #[cfg(feature = "diffusers")]
         "diffusers" => {
-            crate::diffusers::execute_diffusers_job(nats, state, config, &job, cancel_rx).await
+            crate::diffusers::execute_diffusers_job(nats, state, config, job, cancel_rx).await
         }
         _ => {
             let docker = docker.as_ref().ok_or_else(|| {
@@ -1069,7 +1126,7 @@ async fn execute_job(
                 cache,
                 signature_verifier,
                 registry_allowlist,
-                &job,
+                job,
                 cancel_rx,
             )
             .await
@@ -1127,12 +1184,7 @@ async fn execute_wasm_job(
     // Spawn WASM runner
     let wasm_handle = tokio::spawn(async move { executor.run(wasm_config, output_tx).await });
 
-    // Lease renewal interval (every 30 seconds)
-    let mut lease_interval =
-        tokio::time::interval(Duration::from_secs(LEASE_RENEWAL_INTERVAL_SECS));
-    lease_interval.tick().await; // Skip immediate first tick
-
-    // Process WASM output with cancellation and lease renewal support
+    // Process WASM output with cancellation support
     let mut cancelled = false;
     let (exit_code, token_count, timed_out) = loop {
         select! {
@@ -1145,13 +1197,6 @@ async fn execute_wasm_job(
                     cancelled = true;
                     wasm_handle.abort();
                     break (0, 0, false);
-                }
-            }
-            // Lease renewal tick
-            _ = lease_interval.tick() => {
-                debug!("Renewing lease for WASM job {}", job_id);
-                if let Err(e) = nats.renew_lease(job_id, LEASE_EXTENSION_SECS).await {
-                    warn!("Failed to renew lease for WASM job {}: {}", job_id, e);
                 }
             }
         }
@@ -1428,12 +1473,7 @@ async fn execute_container_job(
     let mut container_failure: Option<String> = None;
     let mut cancelled = false;
 
-    // Lease renewal interval (every 30 seconds)
-    let mut lease_interval =
-        tokio::time::interval(Duration::from_secs(LEASE_RENEWAL_INTERVAL_SECS));
-    lease_interval.tick().await; // Skip immediate first tick
-
-    // Process container output and forward to NATS, with cancellation and lease renewal
+    // Process container output and forward to NATS, with cancellation
     loop {
         select! {
             next = output_rx.recv() => {
@@ -1477,15 +1517,6 @@ async fn execute_container_job(
                     break;
                 }
             }
-            // Lease renewal tick
-            _ = lease_interval.tick() => {
-                debug!("Renewing lease for job {}", job_id);
-                if let Err(e) = nats.renew_lease(job_id, LEASE_EXTENSION_SECS).await {
-                    warn!("Failed to renew lease for job {}: {}", job_id, e);
-                    // Don't fail the job just because lease renewal failed
-                    // Coordinator will handle lease expiry if needed
-                }
-            }
         }
     }
 
@@ -1511,7 +1542,7 @@ async fn execute_container_job(
     }
 
     // Every result delivered (and, when the Coordinator acknowledges them,
-    // stored) before the Job may succeed. The lease is kept alive meanwhile.
+    // stored) before the Job may succeed.
     let mut delivery: std::result::Result<usize, String> = Ok(0);
     if !cancelled {
         let finished = results.finish();
@@ -1524,11 +1555,6 @@ async fn execute_container_job(
                         info!("Container job {} cancelled while its results were delivered", job_id);
                         cancelled = true;
                         break Ok(0);
-                    }
-                }
-                _ = lease_interval.tick() => {
-                    if let Err(e) = nats.renew_lease(job_id, LEASE_EXTENSION_SECS).await {
-                        warn!("Failed to renew lease for job {}: {}", job_id, e);
                     }
                 }
             }
@@ -2011,6 +2037,23 @@ impl Drop for PreloadRound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Renewals made while a Job of `secs` runs, with a 30 s interval
+    async fn renewals_during(secs: u64) -> u32 {
+        let count = std::cell::Cell::new(0);
+        let work = Box::pin(tokio::time::sleep(Duration::from_secs(secs)));
+        keep_renewing(work, Duration::from_secs(30), || async {
+            count.set(count.get() + 1)
+        })
+        .await;
+        count.get()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_lease_is_renewed_until_the_job_ends() {
+        assert_eq!(renewals_during(10).await, 0);
+        assert_eq!(renewals_during(100).await, 3);
+    }
 
     // --- parse_nvidia_smi_output tests ---
 
