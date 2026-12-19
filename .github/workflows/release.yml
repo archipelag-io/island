@@ -42,8 +42,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # 22.04 keeps glibc at 2.35: on ubuntu-latest the binary needed 2.38
+          # and did not start on Ubuntu 22.04 or Debian 12.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             platform: linux-x86_64
             features: diffusers,gguf
             use_cross: false
@@ -101,9 +103,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ matrix.platform }}-cargo-${{ hashFiles('Cargo.lock') }}
+          # With the OS in the key: target/ from a newer image links newer glibc symbols
+          key: ${{ matrix.platform }}-${{ matrix.os }}-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ matrix.platform }}-cargo-
+            ${{ matrix.platform }}-${{ matrix.os }}-cargo-
 
       - name: Install cross
         if: matrix.use_cross
@@ -116,6 +119,17 @@ jobs:
       - name: Build (native)
         if: ${{ !matrix.use_cross }}
         run: cargo build --release --features ${{ matrix.features }} --target ${{ matrix.target }}
+
+      - name: Check the oldest glibc it runs on (Linux only)
+        if: runner.os == 'Linux'
+        run: |
+          NEEDS=$(objdump -T "target/${{ matrix.target }}/release/${{ matrix.binary_name }}" \
+            | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+          echo "Needs glibc $NEEDS"
+          if [ "$(printf '%s\n2.35\n' "$NEEDS" | sort -V | tail -1)" != "2.35" ]; then
+            echo "::error::The binary needs glibc $NEEDS; it must start on 2.35 (Ubuntu 22.04)"
+            exit 1
+          fi
 
       - name: Download crun (Linux only)
         if: matrix.crun_arch
