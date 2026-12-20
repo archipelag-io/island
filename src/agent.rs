@@ -587,7 +587,9 @@ impl Agent {
 
     /// Register with coordinator
     async fn register_and_setup(&self, capabilities: &HostCapabilities) -> Result<()> {
-        self.nats.register(capabilities.clone()).await?;
+        self.nats
+            .register(capabilities.clone(), self.config.host.name.clone())
+            .await?;
         Ok(())
     }
 
@@ -618,7 +620,11 @@ impl Agent {
             tokio::time::sleep(backoff_with_jitter).await;
 
             // Try to re-register first (in case coordinator lost our state)
-            if let Err(e) = self.nats.register(capabilities.clone()).await {
+            if let Err(e) = self
+                .nats
+                .register(capabilities.clone(), self.config.host.name.clone())
+                .await
+            {
                 warn!("Failed to re-register: {}", e);
                 backoff = std::cmp::min(backoff * 2, max_backoff);
                 continue;
