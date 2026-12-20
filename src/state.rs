@@ -301,7 +301,12 @@ async fn verify_file_hash(path: &Path, expected_hash: &str) -> Result<bool> {
 
 /// Download a file from a URL
 async fn download_file(url: &str) -> Result<Vec<u8>> {
-    let response = reqwest::get(url).await.context("Failed to download file")?;
+    let client = crate::model_cache::download_client(crate::model_cache::DOWNLOAD_IDLE_LIMIT)?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .context("Failed to download file")?;
 
     if !response.status().is_success() {
         anyhow::bail!("Download failed with status: {}", response.status());

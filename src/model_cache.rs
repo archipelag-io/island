@@ -57,6 +57,8 @@ pub struct ModelCache {
     max_cache_bytes: u64,
     hf_token: Option<String>,
     entries: RwLock<HashMap<String, CachedModel>>,
+    /// See [`DOWNLOAD_IDLE_LIMIT`]; shorter in tests
+    idle_limit: std::time::Duration,
 }
 
 #[allow(dead_code)]
@@ -88,6 +90,7 @@ impl ModelCache {
             max_cache_bytes,
             hf_token,
             entries: RwLock::new(HashMap::new()),
+            idle_limit: DOWNLOAD_IDLE_LIMIT,
         };
 
         Ok(cache)
@@ -277,7 +280,7 @@ impl ModelCache {
         ));
 
         // Streaming download (with optional HF auth for gated models)
-        let client = reqwest::Client::new();
+        let client = download_client(self.idle_limit)?;
         let mut request = client.get(download_url);
         if let Some(token) = &self.hf_token {
             request = request.header("Authorization", format!("Bearer {}", token));
@@ -318,6 +321,12 @@ impl ModelCache {
                 Ok(chunk) => chunk,
                 Err(e) => {
                     let _ = tokio::fs::remove_file(&tmp_path).await;
+                    if e.is_timeout() {
+                        anyhow::bail!(
+                            "Model download stopped: nothing received for {} s",
+                            self.idle_limit.as_secs()
+                        );
+                    }
                     return Err(anyhow::Error::new(e).context("Error reading download stream"));
                 }
             };
@@ -424,6 +433,20 @@ pub enum Preload {
     UnknownSize,
 }
 
+/// How long a download may go without receiving anything. A connection can die
+/// without a word (the network changed, the computer slept); without a limit
+/// the Job, and every later Job for the same model, would wait for it forever.
+pub(crate) const DOWNLOAD_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// HTTP client for downloads of any length: limited by silence, not in total
+pub(crate) fn download_client(idle_limit: std::time::Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(idle_limit)
+        .build()
+        .context("Failed to create the download client")
+}
+
 /// The size of the file at `url`, from a HEAD request (redirects followed).
 /// `Content-Length` of the final answer, or HuggingFace's `X-Linked-Size`.
 async fn remote_size(url: &str, hf_token: Option<&str>) -> Option<u64> {
@@ -513,7 +536,7 @@ async fn resolve_huggingface(hf_ref: &str, hf_token: Option<&str>) -> Result<Res
         let api_url = format!("https://huggingface.co/api/models/{}", repo_id);
         info!("Querying HuggingFace Hub: {}", api_url);
 
-        let client = reqwest::Client::new();
+        let client = download_client(DOWNLOAD_IDLE_LIMIT)?;
         let mut request = client
             .get(&api_url)
             .header("User-Agent", "archipelag-island/0.4");
@@ -917,6 +940,66 @@ mod tests {
             .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    /// Sends part of the first answer and then nothing, as a dead connection
+    /// does; later requests get the whole file
+    async fn stalling_server(body: Vec<u8>) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut first = true;
+            let mut open = Vec::new();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                let sent = if first { body.len() / 2 } else { body.len() };
+                socket.write_all(&body[..sent]).await.unwrap();
+                if first {
+                    open.push(socket);
+                }
+                first = false;
+            }
+        });
+        format!("http://{}/tiny.gguf", addr)
+    }
+
+    #[tokio::test]
+    async fn a_stalled_download_fails_and_does_not_block_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = test_cache(&dir);
+        cache.idle_limit = std::time::Duration::from_millis(300);
+        cache.init().await.unwrap();
+        let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        let url = stalling_server(body.clone()).await;
+
+        // The second waits for the first one's lock
+        let limit = std::time::Duration::from_secs(10);
+        let (first, second) = tokio::time::timeout(limit, async {
+            tokio::join!(
+                cache.download_model(&url, None),
+                cache.download_model(&url, None)
+            )
+        })
+        .await
+        .expect("a stalled download must not hang");
+
+        let error = first.unwrap_err().to_string();
+        assert!(error.contains("nothing received"), "{error}");
+        let path = second.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
 
     #[test]

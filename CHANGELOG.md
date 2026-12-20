@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A download whose connection dies no longer hangs the Job, and every later Job for the same model, for up to an hour. A model, WASM or other file download fails after 60 seconds without receiving anything, and an image pull after 10 minutes without progress; the next Job for the model starts the download again
+
 ## [0.12.5] - 2026-12-20
 
 ### Changed
