@@ -16,6 +16,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
+/// How long an image pull may go without progress. Generous: Docker can be
+/// quiet while it unpacks a large layer.
+const PULL_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Cache configuration
 #[allow(dead_code)]
 #[derive(Debug, Deserialize, Clone)]
@@ -258,7 +262,17 @@ impl CacheManager {
 
         let mut stream = docker.create_image(Some(options), None, None);
 
-        while let Some(result) = stream.next().await {
+        // Docker reports progress all along; long silence means a dead pull
+        while let Some(result) = tokio::time::timeout(PULL_IDLE_LIMIT, stream.next())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Pull of image {} stopped: no progress for {} minutes",
+                    image,
+                    PULL_IDLE_LIMIT.as_secs() / 60
+                )
+            })?
+        {
             match result {
                 Ok(info) => {
                     if let Some(status) = info.status {
