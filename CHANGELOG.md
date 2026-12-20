@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.5] - 2026-12-20
+
 ### Changed
 - The Island sends the name from its config file (`[host] name`) when it registers, so you can tell your Islands apart in your Islands list. Only you and the Archipelag.io team see it. The installers set it to the computer's name; change it in `~/.island/config.toml` and restart the Island to use another, or remove the line to send none
 
