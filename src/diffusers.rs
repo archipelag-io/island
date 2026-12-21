@@ -20,7 +20,6 @@
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Module, Tensor};
 use candle_transformers::models::stable_diffusion;
-use hf_hub::api::sync::ApiBuilder;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokenizers::Tokenizer;
@@ -28,6 +27,7 @@ use tokio::sync::{watch, RwLock};
 use tracing::info;
 
 use crate::config::AgentConfig;
+use crate::model_cache::ModelCache;
 use crate::nats::{AssignJob, NatsAgent};
 use crate::progress::{JobActivity, Stage};
 use crate::state::StateManager;
@@ -147,50 +147,40 @@ pub(crate) struct ModelFiles {
     unet_weights: PathBuf,
 }
 
-/// Download (or reuse from the HuggingFace cache) every file a layout needs.
-pub(crate) fn download_model_files(layout: &ModelLayout) -> Result<ModelFiles> {
-    // `from_env` honours HF_HOME / HF_ENDPOINT (`Api::new()` ignores them).
-    let api = ApiBuilder::from_env()
-        .with_progress(false)
-        .build()
-        .context("Failed to create HuggingFace Hub API client")?;
-    // Every repo used here is public. A stale token in the HF cache makes the Hub
-    // answer 401 even for public files, so retry those downloads anonymously.
-    let anonymous = ApiBuilder::from_env()
-        .with_progress(false)
-        .with_token(None)
-        .build()
-        .context("Failed to create HuggingFace Hub API client")?;
-
+/// Download every file a layout needs, through the Island's model cache: a
+/// download that receives nothing for a minute fails instead of hanging the
+/// Job. Files an earlier version left in the HuggingFace cache are used as is.
+pub(crate) async fn download_model_files(
+    layout: &ModelLayout,
+    cache: &ModelCache,
+) -> Result<ModelFiles> {
     info!(
-        "Downloading {:?} components from {} (tokenizer from {})",
+        "Getting {:?} components from {} (tokenizer from {})",
         layout.architecture, layout.repo, layout.tokenizer_repo
     );
+    let hf_cache = hf_hub::Cache::from_env();
 
-    let get = |repo: &str, file: &str| -> Result<PathBuf> {
-        match api.model(repo.to_string()).get(file) {
-            Ok(path) => Ok(path),
-            Err(e) if e.to_string().contains("status code 401") => {
-                tracing::warn!(
-                    "HuggingFace returned 401 for {}/{}; retrying without the cached token",
-                    repo,
-                    file
-                );
-                anonymous.model(repo.to_string()).get(file)
+    let get = |repo: String, file: &'static str| {
+        let known = hf_cache.model(repo.clone()).get(file);
+        async move {
+            match known {
+                Some(path) => Ok(path),
+                None => cache
+                    .download_model(&format!("hf://{repo}:{file}"), None)
+                    .await
+                    .with_context(|| format!("Failed to download {file} from {repo}")),
             }
-            Err(e) => Err(e),
         }
-        .with_context(|| format!("Failed to download {} from {}", file, repo))
     };
 
     let files = ModelFiles {
-        tokenizer: get(layout.tokenizer_repo, layout.tokenizer_file)?,
-        clip_weights: get(&layout.repo, layout.clip_file)?,
-        vae_weights: get(&layout.repo, layout.vae_file)?,
-        unet_weights: get(&layout.repo, layout.unet_file)?,
+        tokenizer: get(layout.tokenizer_repo.to_string(), layout.tokenizer_file).await?,
+        clip_weights: get(layout.repo.clone(), layout.clip_file).await?,
+        vae_weights: get(layout.repo.clone(), layout.vae_file).await?,
+        unet_weights: get(layout.repo.clone(), layout.unet_file).await?,
     };
 
-    info!("All model components downloaded");
+    info!("All model components are there");
     Ok(files)
 }
 
@@ -456,7 +446,7 @@ pub(crate) fn generate_png(
 /// Execute a diffusers workload
 pub async fn execute_diffusers_job(
     nats: &NatsAgent,
-    _state: &Arc<RwLock<StateManager>>,
+    state: &Arc<RwLock<StateManager>>,
     _config: &AgentConfig,
     job: &AssignJob,
     progress: &Arc<JobActivity>,
@@ -499,18 +489,22 @@ pub async fn execute_diffusers_job(
     nats.publish_progress(job_id, 0, params.num_steps as u32)
         .await?;
 
-    // Download model files from HuggingFace (blocking)
+    // Download model files from HuggingFace
     progress.advance(Stage::Downloading);
-    let layout_clone = layout.clone();
-    let model_files =
-        match tokio::task::spawn_blocking(move || download_model_files(&layout_clone)).await? {
-            Ok(files) => files,
-            Err(e) => {
-                nats.publish_status(job_id, "failed", Some(format!("Diffusers error: {:#}", e)))
-                    .await?;
-                return Ok(());
-            }
-        };
+    let model_cache = {
+        let st = state.read().await;
+        st.model_cache()
+            .context("Model cache not initialized")?
+            .clone()
+    };
+    let model_files = match download_model_files(&layout, &model_cache).await {
+        Ok(files) => files,
+        Err(e) => {
+            nats.publish_status(job_id, "failed", Some(format!("Diffusers error: {:#}", e)))
+                .await?;
+            return Ok(());
+        }
+    };
 
     if *cancel_rx.borrow() {
         nats.publish_status(job_id, "cancelled", None).await?;
@@ -693,11 +687,12 @@ mod tests {
     ///
     /// `DIFFUSERS_E2E_OUT=/tmp/out.png cargo test --release --features diffusers \
     ///   diffusers::tests::sd15_end_to_end -- --ignored --nocapture`
-    #[test]
+    #[tokio::test]
     #[ignore]
-    fn sd15_end_to_end() {
+    async fn sd15_end_to_end() {
         let layout = resolve_layout("hf://stable-diffusion-v1-5/stable-diffusion-v1-5").unwrap();
-        let files = download_model_files(&layout).unwrap();
+        let cache = ModelCache::new(&Default::default()).unwrap();
+        let files = download_model_files(&layout, &cache).await.unwrap();
         let params = GenerationParams::from_input(&serde_json::json!({
             "prompt": "a lighthouse on a small island at sunset, oil painting",
             "steps": std::env::var("DIFFUSERS_E2E_STEPS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(20),
