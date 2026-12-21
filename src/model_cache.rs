@@ -40,10 +40,12 @@ fn download_lock(cache_key: &str) -> Arc<tokio::sync::Mutex<()>> {
     locks.entry(cache_key.to_string()).or_default().clone()
 }
 
-/// Holds the URI a model was downloaded from, next to its files: the directory
-/// name is only a hash. Ends in `.tmp` so that older Island versions, which
-/// take any other file for the model, skip it.
-const SOURCE_FILE: &str = "source.tmp";
+/// The file that holds the URI a model was downloaded from, as the name of its
+/// directory is only a hash. It lies beside the directory, because any other
+/// file inside counts as part of the model.
+fn source_file(model_dir: &Path) -> PathBuf {
+    model_dir.with_extension("source")
+}
 
 /// Metadata for a cached model file
 #[allow(dead_code)]
@@ -63,7 +65,7 @@ impl CachedModel {
         }
         self.url = uri.to_string();
         if let Some(dir) = self.path.parent() {
-            if let Err(e) = std::fs::write(dir.join(SOURCE_FILE), uri) {
+            if let Err(e) = std::fs::write(source_file(dir), uri) {
                 debug!("Could not note the source of {}: {}", uri, e);
             }
         }
@@ -139,7 +141,7 @@ impl ModelCache {
                                     last_used: metadata
                                         .modified()
                                         .unwrap_or(SystemTime::UNIX_EPOCH),
-                                    url: std::fs::read_to_string(path.join(SOURCE_FILE))
+                                    url: std::fs::read_to_string(source_file(&path))
                                         .unwrap_or_default(),
                                 },
                             );
@@ -450,6 +452,7 @@ impl ModelCache {
                 let dir = entry.path.parent().unwrap_or(Path::new(""));
                 if dir.starts_with(&self.cache_dir) {
                     let _ = std::fs::remove_dir_all(dir);
+                    let _ = std::fs::remove_file(source_file(dir));
                     info!("Evicted cached model: {}", entry.url);
                 }
                 current_size = current_size.saturating_sub(size);
@@ -1214,7 +1217,7 @@ mod tests {
         assert_eq!(restarted.download_model(&url, None).await.unwrap(), path);
 
         // Cached by an older version, without the note: listed once used
-        std::fs::remove_file(path.parent().unwrap().join(SOURCE_FILE)).unwrap();
+        std::fs::remove_file(source_file(path.parent().unwrap())).unwrap();
         let older = test_cache(&dir);
         older.init().await.unwrap();
         assert!(older.cached_models().await.is_empty());
