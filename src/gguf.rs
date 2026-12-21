@@ -1035,11 +1035,15 @@ mod tests {
         assert_eq!(gen.message.unwrap()["role"], "assistant");
     }
 
-    /// An answer cut at the length limit and then continued is the same as one
-    /// that was never cut. CI runs this with a small model.
+    /// An answer cut at the length limit and then continued goes on with the
+    /// words of one that was never cut. CI runs this with a small model.
+    ///
+    /// Only the next words are compared: reading a text in one batch rounds
+    /// differently than writing it token by token, so further on the model may
+    /// choose another word when two are about equally likely.
     #[test]
     #[ignore]
-    fn model_continues_a_cut_answer_as_if_it_was_never_cut() {
+    fn model_continues_a_cut_answer_with_its_next_words() {
         let question =
             json!({"role": "user", "content": "Explain in one paragraph why the sea has tides."});
         let Some((_, events)) =
@@ -1062,8 +1066,18 @@ mod tests {
                 "max_tokens": 48 - cut
             }))
             .unwrap();
-            println!("after {start:?}: {:?}", text_of(&events));
-            assert_eq!(start + &text_of(&events), whole, "cut after {cut} tokens");
+            let rest = text_of(&events);
+            println!("after {start:?}: {rest:?}");
+            let expected = whole.strip_prefix(&start).expect("the same start");
+            let same = rest
+                .chars()
+                .zip(expected.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            assert!(
+                same >= 12,
+                "cut after {cut} tokens: {rest:?}, not {expected:?}"
+            );
             assert!(gen.message.is_none());
         }
     }
