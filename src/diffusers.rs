@@ -29,6 +29,7 @@ use tracing::info;
 
 use crate::config::AgentConfig;
 use crate::nats::{AssignJob, NatsAgent};
+use crate::progress::{JobActivity, Stage};
 use crate::state::StateManager;
 
 /// Model architectures this runtime can execute.
@@ -458,6 +459,7 @@ pub async fn execute_diffusers_job(
     _state: &Arc<RwLock<StateManager>>,
     _config: &AgentConfig,
     job: &AssignJob,
+    progress: &Arc<JobActivity>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let job_id = &job.job_id;
@@ -498,6 +500,7 @@ pub async fn execute_diffusers_job(
         .await?;
 
     // Download model files from HuggingFace (blocking)
+    progress.advance(Stage::Downloading);
     let layout_clone = layout.clone();
     let model_files =
         match tokio::task::spawn_blocking(move || download_model_files(&layout_clone)).await? {
@@ -519,6 +522,8 @@ pub async fn execute_diffusers_job(
     let job_id_clone = job_id.clone();
     let cancel = cancel_rx.clone();
     let gen_params = params.clone();
+    let job_progress = progress.clone();
+    progress.advance(Stage::Loading);
 
     let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let rt = tokio::runtime::Handle::current();
@@ -527,6 +532,7 @@ pub async fn execute_diffusers_job(
             &model_files,
             &gen_params,
             |step, total| {
+                job_progress.advance(Stage::Generating);
                 // Fire-and-forget progress from the blocking thread
                 let n = nats_clone.clone();
                 let jid = job_id_clone.clone();
@@ -538,6 +544,8 @@ pub async fn execute_diffusers_job(
         )
     })
     .await?;
+    // Sending the image may take a while when the connection is poor
+    progress.clear();
 
     match result {
         Ok(png_data) => {

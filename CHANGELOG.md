@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The Island tells the Coordinator what a model or image Job is doing (downloading, loading or generating) and how long ago it last got further, with every lease renewal. The Coordinator can then end a Job that hangs before its first output, instead of leaving it on the Island for up to an hour
+
 ## [0.12.6] - 2026-12-20
 
 ### Fixed

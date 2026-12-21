@@ -7,6 +7,7 @@ use async_nats::jetstream;
 use async_nats::{Client, ConnectOptions, Message, Subscriber};
 
 use crate::credentials::IslandLogin;
+use crate::progress::{JobActivity, Stage};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -431,6 +432,12 @@ pub struct RecommendationsResponse {
 pub struct LeaseRenewal {
     pub job_id: String,
     pub extend_seconds: u64,
+    /// What the Job is doing (`crate::progress::Stage`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<&'static str>,
+    /// Seconds since the Job last got further
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_seconds: Option<u64>,
 }
 
 /// Pairing request message
@@ -1059,10 +1066,18 @@ impl NatsAgent {
     }
 
     /// Renew lease for a running job
-    pub async fn renew_lease(&self, job_id: &str, extend_seconds: u64) -> Result<()> {
+    pub async fn renew_lease(
+        &self,
+        job_id: &str,
+        extend_seconds: u64,
+        progress: &JobActivity,
+    ) -> Result<()> {
+        let (stage, idle_seconds) = progress.report();
         let msg = LeaseRenewal {
             job_id: job_id.to_string(),
             extend_seconds,
+            stage: stage.map(Stage::as_str),
+            idle_seconds,
         };
 
         let payload = serde_json::to_vec(&msg).context("Failed to serialize lease renewal")?;
@@ -1649,6 +1664,26 @@ mod tests {
     #[test]
     fn test_subject_lease() {
         assert_eq!(subjects::lease("host-1"), "host.host-1.lease");
+    }
+
+    #[test]
+    fn a_lease_renewal_says_what_the_job_does_when_known() {
+        let mut msg = LeaseRenewal {
+            job_id: "j".into(),
+            extend_seconds: 60,
+            stage: None,
+            idle_seconds: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&msg).unwrap(),
+            serde_json::json!({"job_id": "j", "extend_seconds": 60})
+        );
+
+        msg.stage = Some(Stage::Loading.as_str());
+        msg.idle_seconds = Some(7);
+        let value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(value["stage"], "loading");
+        assert_eq!(value["idle_seconds"], 7);
     }
 
     #[test]

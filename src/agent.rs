@@ -18,6 +18,7 @@ use crate::nats::{
     JobSubscription, NatsAgent, PerformanceEstimates, PreloadRecommendation,
     RecommendationsResponse, SystemMetricsSnapshot,
 };
+use crate::progress::JobActivity;
 use crate::security::registry::RegistryAllowlist;
 use crate::security::signing::{
     normalize_digest, SignatureResult, SignatureVerifier, CARGO_VERIFICATION_FAILED,
@@ -942,6 +943,8 @@ async fn execute_job(
     // Notify started
     nats.publish_status(job_id, "started", None).await?;
 
+    let progress = Arc::new(JobActivity::default());
+
     // Every runtime runs under one lease keeper: a Job whose lease runs out is
     // failed by the Coordinator ("Island stopped responding")
     keep_renewing(
@@ -954,11 +957,15 @@ async fn execute_job(
             signature_verifier,
             registry_allowlist,
             &job,
+            &progress,
             cancel_rx,
         )),
         Duration::from_secs(LEASE_RENEWAL_INTERVAL_SECS),
         || async {
-            if let Err(e) = nats.renew_lease(job_id, LEASE_EXTENSION_SECS).await {
+            if let Err(e) = nats
+                .renew_lease(job_id, LEASE_EXTENSION_SECS, &progress)
+                .await
+            {
                 // The Job goes on; the Coordinator handles an expired lease
                 warn!("Failed to renew lease for job {}: {}", job_id, e);
             }
@@ -995,6 +1002,7 @@ async fn run_job(
     signature_verifier: &Arc<SignatureVerifier>,
     registry_allowlist: &Arc<RegistryAllowlist>,
     job: &AssignJob,
+    #[allow(unused_variables)] progress: &Arc<JobActivity>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let job_id = &job.job_id;
@@ -1113,10 +1121,13 @@ async fn run_job(
         #[cfg(feature = "onnx")]
         "onnx" => crate::onnx::execute_onnx_job(nats, state, job, cancel_rx).await,
         #[cfg(feature = "gguf")]
-        "llmcpp" => crate::gguf::execute_gguf_job(nats, state, config, job, cancel_rx).await,
+        "llmcpp" => {
+            crate::gguf::execute_gguf_job(nats, state, config, job, progress, cancel_rx).await
+        }
         #[cfg(feature = "diffusers")]
         "diffusers" => {
-            crate::diffusers::execute_diffusers_job(nats, state, config, job, cancel_rx).await
+            crate::diffusers::execute_diffusers_job(nats, state, config, job, progress, cancel_rx)
+                .await
         }
         _ => {
             let docker = docker.as_ref().ok_or_else(|| {

@@ -70,6 +70,8 @@ mod onnx;
 #[cfg(feature = "pipeline")]
 mod pipeline;
 mod preload;
+#[cfg_attr(not(any(feature = "gguf", feature = "diffusers")), allow(dead_code))]
+mod progress;
 mod result_delivery;
 #[allow(dead_code)]
 mod security;

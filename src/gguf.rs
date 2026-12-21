@@ -59,6 +59,7 @@ use crate::llama_chat::{
     self, ChatParser, ChatTemplateParams, ChatTemplateResult, GrammarTriggerType,
 };
 use crate::nats::{AssignJob, NatsAgent};
+use crate::progress::{JobActivity, Stage};
 use crate::state::StateManager;
 
 /// Context size when the Cargo does not set one
@@ -88,7 +89,7 @@ fn backend() -> Result<&'static LlamaBackend> {
     Ok(BACKEND.get_or_init(|| backend))
 }
 
-fn load_model(path: &Path) -> Result<Arc<LlamaModel>> {
+fn load_model(path: &Path, progress: &Arc<JobActivity>) -> Result<Arc<LlamaModel>> {
     let mut slot = LOADED_MODEL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((loaded_path, model)) = slot.as_ref() {
         if loaded_path == path {
@@ -97,7 +98,12 @@ fn load_model(path: &Path) -> Result<Arc<LlamaModel>> {
     }
     // Release the previous model before loading the next one
     *slot = None;
-    let model = LlamaModel::load_from_file(backend()?, path, &LlamaModelParams::default())
+    let loading = progress.clone();
+    let params = LlamaModelParams::default().with_progress_callback(move |_| {
+        loading.advance(Stage::Loading);
+        true // go on
+    });
+    let model = LlamaModel::load_from_file(backend()?, path, &params)
         .map_err(|e| anyhow::anyhow!("Failed to load GGUF model: {:?}", e))?;
     let model = Arc::new(model);
     *slot = Some((path.to_path_buf(), model.clone()));
@@ -170,6 +176,7 @@ pub async fn execute_gguf_job(
     state: &Arc<RwLock<StateManager>>,
     _config: &AgentConfig,
     job: &AssignJob,
+    progress: &Arc<JobActivity>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let job_id = &job.job_id;
@@ -201,10 +208,12 @@ pub async fn execute_gguf_job(
             .clone()
     };
 
+    progress.advance(Stage::Downloading);
     let model_path = model_cache
         .download_model(model_url, job.model_hash.as_deref())
         .await
         .with_context(|| format!("Failed to download GGUF model: {}", model_url))?;
+    progress.advance(Stage::Loading);
 
     // Check cancellation
     if *cancel_rx.borrow() {
@@ -219,6 +228,7 @@ pub async fn execute_gguf_job(
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(256);
     let cancel = cancel_rx.clone();
+    let job_progress = progress.clone();
     let generate_handle = tokio::task::spawn_blocking(move || {
         generate(
             &model_path,
@@ -228,6 +238,7 @@ pub async fn execute_gguf_job(
             sampling,
             &tx,
             &cancel,
+            &job_progress,
         )
     });
 
@@ -242,7 +253,9 @@ pub async fn execute_gguf_job(
         seq += 1;
     }
 
-    match generate_handle.await? {
+    let generated = generate_handle.await?;
+    progress.clear();
+    match generated {
         Ok(gen) => {
             nats.publish_output(job_id, seq, &done_event(&gen), true)
                 .await?;
@@ -496,6 +509,7 @@ fn usable_cores() -> usize {
     num_cpus::get().min(num_cpus::get_physical())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn generate(
     model_path: &Path,
     context_size: u32,
@@ -504,8 +518,10 @@ fn generate(
     sampling: SamplingParams,
     tx: &tokio::sync::mpsc::Sender<Event>,
     cancel: &watch::Receiver<bool>,
+    progress: &Arc<JobActivity>,
 ) -> Result<Generation> {
-    let model = load_model(model_path)?;
+    let model = load_model(model_path, progress)?;
+    progress.advance(Stage::Generating);
     let context_size = context_size.min(model.n_ctx_train().max(512));
 
     // Render the prompt
@@ -575,6 +591,7 @@ fn generate(
         }
         ctx.decode(&mut batch)
             .map_err(|e| anyhow::anyhow!("Failed to decode prompt: {:?}", e))?;
+        progress.advance(Stage::Generating);
         if *cancel.borrow() {
             break;
         }
@@ -615,6 +632,7 @@ fn generate(
             break;
         }
         completion_tokens += 1;
+        progress.advance(Stage::Generating);
 
         let bytes = vocab.token_to_piece(token, keep_special.contains(&token), None);
         let mut piece = String::with_capacity(
@@ -799,7 +817,17 @@ mod tests {
         } else {
             None
         };
-        let gen = generate(&path, 4096, request, prompt, sampling, &tx, &cancel_rx).unwrap();
+        let gen = generate(
+            &path,
+            4096,
+            request,
+            prompt,
+            sampling,
+            &tx,
+            &cancel_rx,
+            &Arc::default(),
+        )
+        .unwrap();
         unload_model();
         drop(tx);
         let mut events = Vec::new();
@@ -915,7 +943,17 @@ mod tests {
             let (_cancel_tx, cancel_rx) = watch::channel(false);
             let sampling = chat::sampling_params(&input, None);
             let prompt = Some(extract_prompt(&input).unwrap());
-            let gen = generate(&path, 512, None, prompt, sampling, &tx, &cancel_rx).unwrap();
+            let gen = generate(
+                &path,
+                512,
+                None,
+                prompt,
+                sampling,
+                &tx,
+                &cancel_rx,
+                &Arc::default(),
+            )
+            .unwrap();
             unload_model();
             drop(tx);
             let mut events = Vec::new();
