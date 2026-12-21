@@ -285,10 +285,19 @@ impl ModelCache {
         if let Some(token) = &self.hf_token {
             request = request.header("Authorization", format!("Bearer {}", token));
         }
-        let response = request
+        let mut response = request
             .send()
             .await
             .with_context(|| format!("Failed to download model from {}", download_url))?;
+        // With an outdated token HuggingFace answers 401 for public files too
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && self.hf_token.is_some() {
+            tracing::warn!("HuggingFace refused the token; trying {} without it", label);
+            response = client
+                .get(download_url)
+                .send()
+                .await
+                .with_context(|| format!("Failed to download model from {}", download_url))?;
+        }
 
         if !response.status().is_success() {
             anyhow::bail!(
@@ -1264,6 +1273,35 @@ mod tests {
         let parts = model_parts(&q, None).unwrap();
         assert_eq!(parts[1].filename, "M-00002-of-00002.gguf");
         assert_eq!(parts[1].url, "https://x/M-00002-of-00002.gguf?download=1");
+    }
+
+    #[tokio::test]
+    async fn an_outdated_token_does_not_block_a_public_file() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let answer = if request.contains("authorization:") {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"
+                };
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = test_cache(&dir);
+        cache.hf_token = Some("outdated".to_string());
+        let url = format!("http://{addr}/unet.safetensors");
+        let path = cache.download_model(&url, None).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"data");
     }
 
     #[test]
