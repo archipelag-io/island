@@ -156,6 +156,11 @@ pub struct PerformanceEstimates {
     /// Public IP:port as discovered via STUN (for QUIC direct transport)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_addr: Option<String>,
+    /// Models on disk, by the URI their Cargo names. The Coordinator answers
+    /// "any good model" requests with one of these instead of making the
+    /// Consumer wait for a download.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_models: Option<Vec<String>>,
 }
 
 /// Cache metrics snapshot for heartbeat
@@ -2094,6 +2099,7 @@ mod tests {
                 supported_quantization_formats: vec!["gguf".to_string()],
                 nats_rtt_ms: Some(12.5),
                 public_addr: Some("1.2.3.4:5678".to_string()),
+                cached_models: Some(vec!["hf://o/r".to_string()]),
             }),
             asking_prices: Some(HashMap::from([
                 ("llm-chat".to_string(), "2.0".to_string()),
@@ -2107,6 +2113,7 @@ mod tests {
         assert_eq!(v["active_job_metrics"][0]["tokens_generated"], 150);
         assert_eq!(v["cache"]["warm_workload_count"], 2);
         assert_eq!(v["performance_estimates"]["nats_rtt_ms"], 12.5);
+        assert_eq!(v["performance_estimates"]["cached_models"][0], "hf://o/r");
         assert_eq!(
             v["performance_estimates"]["supported_quantization_formats"][0],
             "gguf"

@@ -280,6 +280,9 @@ impl Agent {
         let mut recommendation_tick = tokio::time::interval(Duration::from_secs(900));
         recommendation_tick.tick().await; // consume first immediate tick
 
+        // Taken once: a heartbeat must not wait for the state lock
+        let model_cache = self.state.read().await.model_cache().cloned();
+
         // Heartbeat interval
         let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(10));
 
@@ -320,6 +323,10 @@ impl Agent {
                     });
 
                     let mut perf_estimates = self.compute_performance_estimates(&capabilities);
+
+                    if let Some(model_cache) = &model_cache {
+                        perf_estimates.cached_models = Some(model_cache.cached_models().await);
+                    }
 
                     // Measure NATS RTT for pipeline formation scoring
                     perf_estimates.nats_rtt_ms = self.nats.measure_rtt().await;
@@ -487,19 +494,13 @@ impl Agent {
                         match serde_json::from_slice::<PreloadRecommendation>(&msg.payload) {
                             Ok(rec) => {
                                 info!("Preload recommendation: {} (demand: {:?})", rec.workload_slug, rec.queued_demand);
-                                if let Some(url) = rec.model_url.clone() {
+                                // Downloads need the owner's consent, as in fetch_recommendations
+                                if self.config.preload.enabled {
                                     let state = self.state.clone();
-                                    let hash = rec.model_hash.clone();
-                                    let slug = rec.workload_slug.clone();
                                     tokio::spawn(async move {
-                                        let st = state.read().await;
-                                        if let Some(model_cache) = st.model_cache() {
-                                            let model_cache = model_cache.clone();
-                                            drop(st); // release the read lock before long download
-                                            match model_cache.download_model(&url, hash.as_deref()).await {
-                                                Ok(path) => info!("Preloaded model for {}: {}", slug, path.display()),
-                                                Err(e) => warn!("Preload download failed for {} (non-fatal): {}", slug, e),
-                                            }
+                                        let model_cache = state.read().await.model_cache().cloned();
+                                        if let Some(model_cache) = model_cache {
+                                            preload_recommended(&model_cache, &rec).await;
                                         }
                                     });
                                 }
@@ -711,29 +712,7 @@ impl Agent {
             drop(st);
             // One download at a time, most wanted first.
             for rec in wanted {
-                let Some(url) = rec.model_url.as_deref() else {
-                    continue;
-                };
-                let slug = &rec.workload_slug;
-                match model_cache
-                    .preload_if_room(url, rec.model_hash.as_deref())
-                    .await
-                {
-                    Ok(crate::model_cache::Preload::Cached) => {}
-                    Ok(crate::model_cache::Preload::Downloaded(path)) => {
-                        info!("Preloaded recommended model {} -> {}", slug, path.display())
-                    }
-                    Ok(crate::model_cache::Preload::NoRoom { needed, free }) => debug!(
-                        "Not preloading {}: needs {} MB, {} MB free in the model cache",
-                        slug,
-                        needed / 1_048_576,
-                        free / 1_048_576
-                    ),
-                    Ok(crate::model_cache::Preload::UnknownSize) => {
-                        debug!("Not preloading {}: size unknown", slug)
-                    }
-                    Err(e) => warn!("Preload failed for {}: {}", slug, e),
-                }
+                preload_recommended(&model_cache, &rec).await;
             }
         });
     }
@@ -1911,6 +1890,7 @@ pub(crate) fn compute_performance_estimates_from_capabilities(
         supported_quantization_formats: quantization_formats,
         nats_rtt_ms: None,
         public_addr: None,
+        cached_models: None,
     }
 }
 
@@ -2013,6 +1993,36 @@ async fn island_login(
             );
             None
         }
+    }
+}
+
+/// Download the model of a recommendation if it is new and fits in free space.
+async fn preload_recommended(
+    model_cache: &crate::model_cache::ModelCache,
+    rec: &PreloadRecommendation,
+) {
+    use crate::model_cache::Preload;
+
+    let Some(url) = rec.model_url.as_deref() else {
+        return;
+    };
+    let slug = &rec.workload_slug;
+    match model_cache
+        .preload_if_room(url, rec.model_hash.as_deref())
+        .await
+    {
+        Ok(Preload::Cached) => {}
+        Ok(Preload::Downloaded(path)) => {
+            info!("Preloaded recommended model {} -> {}", slug, path.display())
+        }
+        Ok(Preload::NoRoom { needed, free }) => debug!(
+            "Not preloading {}: needs {} MB, {} MB free in the model cache",
+            slug,
+            needed / 1_048_576,
+            free / 1_048_576
+        ),
+        Ok(Preload::UnknownSize) => debug!("Not preloading {}: size unknown", slug),
+        Err(e) => warn!("Preload failed for {}: {}", slug, e),
     }
 }
 
