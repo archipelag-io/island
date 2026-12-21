@@ -1035,25 +1035,37 @@ mod tests {
         assert_eq!(gen.message.unwrap()["role"], "assistant");
     }
 
-    /// CI runs this with a small model
+    /// An answer cut at the length limit and then continued is the same as one
+    /// that was never cut. CI runs this with a small model.
     #[test]
     #[ignore]
-    fn model_continues_an_answer_in_the_middle_of_a_word() {
-        let Some((gen, events)) = run_model(json!({
-            "messages": [
-                {"role": "user", "content": "Count from one to ten in words."},
-                {"role": "assistant", "content": "one, two, three, four, five, si"}
-            ],
-            "continue_final_message": true,
-            "temperature": 0,
-            "max_tokens": 12
-        })) else {
+    fn model_continues_a_cut_answer_as_if_it_was_never_cut() {
+        let question =
+            json!({"role": "user", "content": "Explain in one paragraph why the sea has tides."});
+        let Some((_, events)) =
+            run_model(json!({"messages": [question], "temperature": 0, "max_tokens": 48}))
+        else {
             return;
         };
-        let text = text_of(&events);
-        println!("continues with: {text:?}");
-        assert!(text.starts_with("x, seven, eight"), "{text}");
-        assert!(gen.message.is_none());
+        let whole = text_of(&events);
+        println!("whole: {whole:?}");
+
+        for cut in [7, 16, 23, 30, 37] {
+            let input = json!({"messages": [question], "temperature": 0, "max_tokens": cut});
+            let (gen, events) = run_model(input).unwrap();
+            assert_eq!(gen.finish_reason, "length");
+            let start = text_of(&events);
+            let (gen, events) = run_model(json!({
+                "messages": [question, {"role": "assistant", "content": start}],
+                "continue_final_message": true,
+                "temperature": 0,
+                "max_tokens": 48 - cut
+            }))
+            .unwrap();
+            println!("after {start:?}: {:?}", text_of(&events));
+            assert_eq!(start + &text_of(&events), whole, "cut after {cut} tokens");
+            assert!(gen.message.is_none());
+        }
     }
 
     #[test]
