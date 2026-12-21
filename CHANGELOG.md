@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- An answer that was cut off at the length limit can be carried on from its last character, even in the middle of a word (`continue_final_message`, advertised as `llmcpp-continue`). The web chat's "Continue" uses it, so the parts fit together
+
 ## [0.13.0] - 2026-12-21
 
 ### Added

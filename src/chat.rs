@@ -23,6 +23,9 @@ pub struct ChatRequest {
     pub json_schema: Option<String>,
     pub parallel_tool_calls: bool,
     pub enable_thinking: bool,
+    /// The start of the answer, which the model carries on from its last
+    /// character (`continue_final_message`). Not part of `messages_json`.
+    pub answer_start: Option<String>,
 }
 
 impl ChatRequest {
@@ -48,6 +51,19 @@ pub fn chat_request(input: &Value) -> Option<ChatRequest> {
     let messages = input.get("messages")?.as_array()?;
     if messages.is_empty() {
         return None;
+    }
+
+    if let Some((earlier, answer_start)) = answer_to_continue(input, messages) {
+        // Only text can be carried on: no thinking, no tool calls, no schema
+        return Some(ChatRequest {
+            messages_json: Value::Array(earlier.to_vec()).to_string(),
+            tools_json: None,
+            tool_choice: None,
+            json_schema: None,
+            parallel_tool_calls: false,
+            enable_thinking: false,
+            answer_start: Some(answer_start.to_string()),
+        });
     }
 
     let mut tools = input
@@ -109,7 +125,39 @@ pub fn chat_request(input: &Value) -> Option<ChatRequest> {
             .get("enable_thinking")
             .and_then(Value::as_bool)
             .unwrap_or(true),
+        answer_start: None,
     })
+}
+
+/// With `continue_final_message`, the messages before the last one and the
+/// last one's text, when that is an answer the model can carry on.
+fn answer_to_continue<'a>(input: &Value, messages: &'a [Value]) -> Option<(&'a [Value], &'a str)> {
+    if input.get("continue_final_message").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let (last, earlier) = messages.split_last()?;
+    let text = last.get("content")?.as_str()?;
+    let is_answer = last.get("role").and_then(Value::as_str) == Some("assistant");
+    (is_answer && !text.is_empty() && !earlier.is_empty()).then_some((earlier, text))
+}
+
+/// Stands in for an answer while the chat template is rendered. Templates
+/// trim answers and put different things before and after them; with this in
+/// its place, the prompt can be cut exactly where the answer goes on.
+const ANSWER_MARKER: &str = "@@island-answer-goes-here@@";
+
+/// `messages_json` with the marker as the last answer
+pub fn messages_with_marker(messages_json: &str) -> serde_json::Result<String> {
+    let mut messages: Vec<Value> = serde_json::from_str(messages_json)?;
+    messages.push(serde_json::json!({"role": "assistant", "content": ANSWER_MARKER}));
+    Ok(Value::Array(messages).to_string())
+}
+
+/// The prompt that ends with `answer_start`, from one rendered with
+/// [`messages_with_marker`]. `None` when the template left the marker out.
+pub fn prompt_ending_with(rendered: &str, answer_start: &str) -> Option<String> {
+    let (before, _) = rendered.rsplit_once(ANSWER_MARKER)?;
+    Some(format!("{before}{answer_start}"))
 }
 
 /// Read sampling settings from the input, falling back to the Cargo's
@@ -410,5 +458,56 @@ mod tests {
         assert_eq!(finish_reason(true, true), "tool_calls");
         assert_eq!(finish_reason(false, true), "length");
         assert_eq!(finish_reason(false, false), "stop");
+    }
+
+    #[test]
+    fn the_last_answer_can_be_continued() {
+        let input = json!({
+            "messages": [
+                {"role": "user", "content": "Count to ten"},
+                {"role": "assistant", "content": "one, two, thr"}
+            ],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "continue_final_message": true
+        });
+        let request = chat_request(&input).unwrap();
+        assert_eq!(request.answer_start.as_deref(), Some("one, two, thr"));
+        assert!(!request.messages_json.contains("two"));
+        assert!(!request.has_tools());
+        assert!(!request.enable_thinking);
+    }
+
+    #[test]
+    fn only_an_answer_with_text_is_continued() {
+        for messages in [
+            json!([{"role": "user", "content": "Hi"}]),
+            json!([{"role": "assistant", "content": "Hi"}]),
+            json!([{"role": "user", "content": "Hi"}, {"role": "assistant", "content": ""}]),
+            json!([{"role": "assistant", "content": "Hi"}, {"role": "user", "content": "Hi"}]),
+        ] {
+            let input = json!({"messages": messages, "continue_final_message": true});
+            assert_eq!(chat_request(&input).unwrap().answer_start, None);
+        }
+        let input = json!({"messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hel"}
+        ]});
+        assert_eq!(chat_request(&input).unwrap().answer_start, None);
+    }
+
+    #[test]
+    fn the_prompt_ends_where_the_answer_stopped() {
+        let messages = messages_with_marker(r#"[{"role":"user","content":"Hi"}]"#).unwrap();
+        let messages: Value = serde_json::from_str(&messages).unwrap();
+        let marker = messages[1]["content"].as_str().unwrap();
+        // As a template of a thinking model renders it
+        let rendered = format!(
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n{marker}<|im_end|>\n"
+        );
+        assert_eq!(
+            prompt_ending_with(&rendered, "Hello, I a").unwrap(),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nHello, I a"
+        );
+        assert_eq!(prompt_ending_with("no marker", "Hello"), None);
     }
 }
