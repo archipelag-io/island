@@ -120,6 +120,16 @@ jobs:
       - name: Run tests (gguf feature)
         run: cargo test --features gguf
 
+      - name: Continue an answer with a real model
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          ISLAND_TEST_GGUF: ${{ runner.temp }}/model.gguf
+        run: |
+          curl -fsSL --retry 3 --max-time 180 -o "$ISLAND_TEST_GGUF" \
+            https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf
+          echo "5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83  $ISLAND_TEST_GGUF" | sha256sum -c -
+          cargo test --features gguf model_continues_a_cut_answer -- --ignored --nocapture
+
   ci-cuda:
     name: CUDA build (linux-x86_64)
     runs-on: ubuntu-latest

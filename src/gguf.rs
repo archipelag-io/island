@@ -27,13 +27,19 @@ pub(crate) const LLAMA_CPP_RUNTIMES: &[&str] = &["llmcpp-2604", "llmcpp-2611"];
 /// Coordinator adds the suffix itself when a Cargo's model is split.
 pub(crate) const SPLIT_SUFFIX: &str = "-split";
 
+/// Says that this Island carries on an answer from its last character
+/// (`continue_final_message`). Older Islands would start a new answer, so the
+/// Coordinator asks them for the rest in words instead.
+pub(crate) const CONTINUE_TAG: &str = "llmcpp-continue";
+
 /// Every llama.cpp runtime tag this Island advertises: `llmcpp`, its
-/// generations, and the split-GGUF form of each.
+/// generations, the split-GGUF form of each, and `llmcpp-continue`.
 pub(crate) fn llama_cpp_runtime_tags() -> Vec<String> {
     let base = std::iter::once("llmcpp").chain(LLAMA_CPP_RUNTIMES.iter().copied());
     base.clone()
         .map(str::to_string)
         .chain(base.map(|tag| format!("{tag}{SPLIT_SUFFIX}")))
+        .chain([CONTINUE_TAG.to_string()])
         .collect()
 }
 
@@ -302,6 +308,31 @@ fn render_chat(model: &LlamaModel, request: &ChatRequest) -> Result<Option<ChatT
     llama_chat::apply_chat_template(model, &template, &params).map(Some)
 }
 
+/// The prompt for carrying on `answer_start`, and the stop texts of the
+/// model's template; `None` when the model ships without a template.
+///
+/// The reply is not parsed: the template's own opening (which may start with
+/// thinking) is behind it, and what follows is plain text.
+fn render_continuation(
+    model: &LlamaModel,
+    request: &ChatRequest,
+    answer_start: &str,
+) -> Result<Option<(String, Vec<String>)>> {
+    let Ok(template) = model.chat_template(None) else {
+        return Ok(None);
+    };
+    let messages = chat::messages_with_marker(&request.messages_json)?;
+    let params = ChatTemplateParams {
+        messages_json: &messages,
+        reasoning_format: Some("auto"),
+        ..Default::default()
+    };
+    let rendered = llama_chat::apply_chat_template(model, &template, &params)?;
+    let prompt = chat::prompt_ending_with(&rendered.prompt, answer_start)
+        .context("This model's chat template leaves out the answer to continue")?;
+    Ok(Some((prompt, rendered.additional_stops)))
+}
+
 /// Grammar sampler for tool calls / JSON output, mirroring llama-server:
 /// lazy grammars only engage once the model starts a tool call.
 fn grammar_sampler(
@@ -525,23 +556,33 @@ fn generate(
     let context_size = context_size.min(model.n_ctx_train().max(512));
 
     // Render the prompt
+    let answer_start = chat_request.as_ref().and_then(|r| r.answer_start.clone());
+    let continuation = match (&chat_request, &answer_start) {
+        (Some(request), Some(start)) => render_continuation(&model, request, start)?,
+        _ => None,
+    };
     let rendered = match &chat_request {
-        Some(request) => render_chat(&model, request)?,
-        None => None,
+        Some(request) if answer_start.is_none() => render_chat(&model, request)?,
+        _ => None,
     };
     let prompt_text = match (&rendered, &chat_request, prompt) {
         (Some(r), _, _) => r.prompt.clone(),
+        _ if continuation.is_some() => continuation
+            .as_ref()
+            .map(|(prompt, _)| prompt.clone())
+            .unwrap_or_default(),
         (None, Some(_), _) => {
             warn!("Model has no chat template; falling back to ChatML");
             let messages: Value =
                 serde_json::from_str(&chat_request.as_ref().unwrap().messages_json)?;
-            extract_prompt(&json!({ "messages": messages }))?
+            extract_prompt(&json!({ "messages": messages }))? + &answer_start.unwrap_or_default()
         }
         (None, None, Some(p)) => p,
         (None, None, None) => anyhow::bail!("No prompt to generate from"),
     };
 
     let mut stops = sampling.stop.clone();
+    stops.extend(continuation.into_iter().flat_map(|(_, stops)| stops));
     let mut keep_special = HashSet::new();
     let mut grammar = None;
     let mut parser = None;
@@ -992,6 +1033,53 @@ mod tests {
         assert!(!text.contains("<|im_end|>"));
         assert_eq!(gen.finish_reason, "stop");
         assert_eq!(gen.message.unwrap()["role"], "assistant");
+    }
+
+    /// An answer cut at the length limit and then continued goes on with the
+    /// words of one that was never cut. CI runs this with a small model.
+    ///
+    /// Only the next words are compared: reading a text in one batch rounds
+    /// differently than writing it token by token, so further on the model may
+    /// choose another word when two are about equally likely.
+    #[test]
+    #[ignore]
+    fn model_continues_a_cut_answer_with_its_next_words() {
+        let question =
+            json!({"role": "user", "content": "Explain in one paragraph why the sea has tides."});
+        let Some((_, events)) =
+            run_model(json!({"messages": [question], "temperature": 0, "max_tokens": 48}))
+        else {
+            return;
+        };
+        let whole = text_of(&events);
+        println!("whole: {whole:?}");
+
+        for cut in [7, 16, 23, 30, 37] {
+            let input = json!({"messages": [question], "temperature": 0, "max_tokens": cut});
+            let (gen, events) = run_model(input).unwrap();
+            assert_eq!(gen.finish_reason, "length");
+            let start = text_of(&events);
+            let (gen, events) = run_model(json!({
+                "messages": [question, {"role": "assistant", "content": start}],
+                "continue_final_message": true,
+                "temperature": 0,
+                "max_tokens": 48 - cut
+            }))
+            .unwrap();
+            let rest = text_of(&events);
+            println!("after {start:?}: {rest:?}");
+            let expected = whole.strip_prefix(&start).expect("the same start");
+            let same = rest
+                .chars()
+                .zip(expected.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            assert!(
+                same >= 12,
+                "cut after {cut} tokens: {rest:?}, not {expected:?}"
+            );
+            assert!(gen.message.is_none());
+        }
     }
 
     #[test]

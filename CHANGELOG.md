@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- An answer that was cut off at the length limit can be carried on from its last character (`continue_final_message`, advertised as `llmcpp-continue`). The web chat's "Continue" uses it, so the parts fit together
+
 ### Fixed
 - An image model whose download stalls no longer keeps the Job, and its place on the Island, for up to an hour. The files now go through the Island's model cache (`~/.island/model-cache`), where a download fails after 60 seconds without receiving anything. Files already in the Hugging Face cache are still used
 - An outdated Hugging Face token no longer blocks the download of public models: the Island tries again without it
