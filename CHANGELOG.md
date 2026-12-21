@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The Island tells the Coordinator which models it has on disk (`cached_models` in the heartbeat), so a request for any good model can go to one that is ready instead of waiting for a download. Models downloaded by an earlier version are listed from their next use on
+
+### Changed
+- A model the Coordinator recommends at once, not only one from the 15-minute list, is downloaded only with `preload.enabled` and only into free cache space. It never pushes out a model you already have
+
 ## [0.14.0] - 2026-12-21
 
 ### Added

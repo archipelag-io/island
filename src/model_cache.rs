@@ -26,7 +26,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::config::ModelCacheConfig;
 
@@ -40,6 +40,13 @@ fn download_lock(cache_key: &str) -> Arc<tokio::sync::Mutex<()>> {
     locks.entry(cache_key.to_string()).or_default().clone()
 }
 
+/// The file that holds the URI a model was downloaded from, as the name of its
+/// directory is only a hash. It lies beside the directory, because any other
+/// file inside counts as part of the model.
+fn source_file(model_dir: &Path) -> PathBuf {
+    model_dir.with_extension("source")
+}
+
 /// Metadata for a cached model file
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -48,6 +55,21 @@ struct CachedModel {
     size_bytes: u64,
     last_used: SystemTime,
     url: String,
+}
+
+impl CachedModel {
+    /// Keep `uri` for `cached_models`, also after a restart
+    fn remember_source(&mut self, uri: &str) {
+        if self.url == uri {
+            return;
+        }
+        self.url = uri.to_string();
+        if let Some(dir) = self.path.parent() {
+            if let Err(e) = std::fs::write(source_file(dir), uri) {
+                debug!("Could not note the source of {}: {}", uri, e);
+            }
+        }
+    }
 }
 
 /// Model cache manager
@@ -119,7 +141,8 @@ impl ModelCache {
                                     last_used: metadata
                                         .modified()
                                         .unwrap_or(SystemTime::UNIX_EPOCH),
-                                    url: String::new(),
+                                    url: std::fs::read_to_string(source_file(&path))
+                                        .unwrap_or_default(),
                                 },
                             );
                         }
@@ -145,11 +168,12 @@ impl ModelCache {
         let parts = model_parts(&resolved, expected_hash)?;
         let cache_key = url_to_cache_key(&resolved.url);
         {
-            let entries = self.entries.read().await;
-            if entries
-                .get(&cache_key)
-                .is_some_and(|e| model_files_present(&e.path))
+            let mut entries = self.entries.write().await;
+            if let Some(entry) = entries
+                .get_mut(&cache_key)
+                .filter(|e| model_files_present(&e.path))
             {
+                entry.remember_source(uri);
                 return Ok(Preload::Cached);
             }
         }
@@ -169,6 +193,21 @@ impl ModelCache {
         self.download_model(uri, expected_hash)
             .await
             .map(Preload::Downloaded)
+    }
+
+    /// URIs of the models that are on disk, as the Cargos name them. A model
+    /// cached by an Island version before 0.15 is listed from its next use on.
+    pub async fn cached_models(&self) -> Vec<String> {
+        let mut uris: Vec<String> = self
+            .entries
+            .read()
+            .await
+            .values()
+            .filter(|e| !e.url.is_empty() && model_files_present(&e.path))
+            .map(|e| e.url.clone())
+            .collect();
+        uris.sort();
+        uris
     }
 
     /// Cache space not yet used, in bytes.
@@ -207,6 +246,7 @@ impl ModelCache {
             let mut entries = self.entries.write().await;
             if let Some(entry) = entries.get_mut(&cache_key) {
                 if model_files_present(&entry.path) {
+                    entry.remember_source(uri);
                     entry.last_used = SystemTime::now();
                     let _ = filetime::set_file_mtime(&model_dir, filetime::FileTime::now());
                     info!("Model cache hit: {}", display_name);
@@ -243,15 +283,14 @@ impl ModelCache {
         // Register in cache
         {
             let mut entries = self.entries.write().await;
-            entries.insert(
-                cache_key,
-                CachedModel {
-                    path: model_path.clone(),
-                    size_bytes: total,
-                    last_used: SystemTime::now(),
-                    url: uri.to_string(),
-                },
-            );
+            let mut entry = CachedModel {
+                path: model_path.clone(),
+                size_bytes: total,
+                last_used: SystemTime::now(),
+                url: String::new(),
+            };
+            entry.remember_source(uri);
+            entries.insert(cache_key, entry);
         }
 
         Ok(model_path)
@@ -413,6 +452,7 @@ impl ModelCache {
                 let dir = entry.path.parent().unwrap_or(Path::new(""));
                 if dir.starts_with(&self.cache_dir) {
                     let _ = std::fs::remove_dir_all(dir);
+                    let _ = std::fs::remove_file(source_file(dir));
                     info!("Evicted cached model: {}", entry.url);
                 }
                 current_size = current_size.saturating_sub(size);
@@ -1158,6 +1198,31 @@ mod tests {
             Preload::Cached
         );
         assert_eq!(cache.free_bytes().await, 1024 * 1024 * 1024 - 10);
+    }
+
+    #[tokio::test]
+    async fn cached_models_are_listed_by_uri_also_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = test_cache(&dir);
+        let (url, _hits) = slow_server(b"tiny model".to_vec()).await;
+        assert!(cache.cached_models().await.is_empty());
+        let path = cache.download_model(&url, None).await.unwrap();
+        assert_eq!(cache.cached_models().await, vec![url.clone()]);
+
+        let restarted = test_cache(&dir);
+        restarted.init().await.unwrap();
+        assert_eq!(restarted.cached_models().await, vec![url.clone()]);
+        // The note is neither taken for the model nor counted
+        assert_eq!(restarted.free_bytes().await, 1024 * 1024 * 1024 - 10);
+        assert_eq!(restarted.download_model(&url, None).await.unwrap(), path);
+
+        // Cached by an older version, without the note: listed once used
+        std::fs::remove_file(source_file(path.parent().unwrap())).unwrap();
+        let older = test_cache(&dir);
+        older.init().await.unwrap();
+        assert!(older.cached_models().await.is_empty());
+        older.download_model(&url, None).await.unwrap();
+        assert_eq!(older.cached_models().await, vec![url]);
     }
 
     #[tokio::test]
