@@ -29,7 +29,7 @@ use tracing::info;
 
 use crate::config::AgentConfig;
 use crate::nats::{AssignJob, NatsAgent};
-use crate::progress::{JobProgress, Stage};
+use crate::progress::{JobActivity, Stage};
 use crate::state::StateManager;
 
 /// Model architectures this runtime can execute.
@@ -459,7 +459,7 @@ pub async fn execute_diffusers_job(
     _state: &Arc<RwLock<StateManager>>,
     _config: &AgentConfig,
     job: &AssignJob,
-    progress: &Arc<JobProgress>,
+    progress: &Arc<JobActivity>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let job_id = &job.job_id;

@@ -7,7 +7,7 @@ use async_nats::jetstream;
 use async_nats::{Client, ConnectOptions, Message, Subscriber};
 
 use crate::credentials::IslandLogin;
-use crate::progress::{JobProgress, Stage};
+use crate::progress::{JobActivity, Stage};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1070,7 +1070,7 @@ impl NatsAgent {
         &self,
         job_id: &str,
         extend_seconds: u64,
-        progress: &JobProgress,
+        progress: &JobActivity,
     ) -> Result<()> {
         let (stage, idle_seconds) = progress.report();
         let msg = LeaseRenewal {

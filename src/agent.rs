@@ -18,7 +18,7 @@ use crate::nats::{
     JobSubscription, NatsAgent, PerformanceEstimates, PreloadRecommendation,
     RecommendationsResponse, SystemMetricsSnapshot,
 };
-use crate::progress::JobProgress;
+use crate::progress::JobActivity;
 use crate::security::registry::RegistryAllowlist;
 use crate::security::signing::{
     normalize_digest, SignatureResult, SignatureVerifier, CARGO_VERIFICATION_FAILED,
@@ -943,7 +943,7 @@ async fn execute_job(
     // Notify started
     nats.publish_status(job_id, "started", None).await?;
 
-    let progress = Arc::new(JobProgress::default());
+    let progress = Arc::new(JobActivity::default());
 
     // Every runtime runs under one lease keeper: a Job whose lease runs out is
     // failed by the Coordinator ("Island stopped responding")
@@ -1002,7 +1002,7 @@ async fn run_job(
     signature_verifier: &Arc<SignatureVerifier>,
     registry_allowlist: &Arc<RegistryAllowlist>,
     job: &AssignJob,
-    #[allow(unused_variables)] progress: &Arc<JobProgress>,
+    #[allow(unused_variables)] progress: &Arc<JobActivity>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let job_id = &job.job_id;

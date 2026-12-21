@@ -59,7 +59,7 @@ use crate::llama_chat::{
     self, ChatParser, ChatTemplateParams, ChatTemplateResult, GrammarTriggerType,
 };
 use crate::nats::{AssignJob, NatsAgent};
-use crate::progress::{JobProgress, Stage};
+use crate::progress::{JobActivity, Stage};
 use crate::state::StateManager;
 
 /// Context size when the Cargo does not set one
@@ -89,7 +89,7 @@ fn backend() -> Result<&'static LlamaBackend> {
     Ok(BACKEND.get_or_init(|| backend))
 }
 
-fn load_model(path: &Path, progress: &Arc<JobProgress>) -> Result<Arc<LlamaModel>> {
+fn load_model(path: &Path, progress: &Arc<JobActivity>) -> Result<Arc<LlamaModel>> {
     let mut slot = LOADED_MODEL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((loaded_path, model)) = slot.as_ref() {
         if loaded_path == path {
@@ -176,7 +176,7 @@ pub async fn execute_gguf_job(
     state: &Arc<RwLock<StateManager>>,
     _config: &AgentConfig,
     job: &AssignJob,
-    progress: &Arc<JobProgress>,
+    progress: &Arc<JobActivity>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let job_id = &job.job_id;
@@ -518,7 +518,7 @@ fn generate(
     sampling: SamplingParams,
     tx: &tokio::sync::mpsc::Sender<Event>,
     cancel: &watch::Receiver<bool>,
-    progress: &Arc<JobProgress>,
+    progress: &Arc<JobActivity>,
 ) -> Result<Generation> {
     let model = load_model(model_path, progress)?;
     progress.advance(Stage::Generating);

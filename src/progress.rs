@@ -41,14 +41,14 @@ impl Stage {
 
 /// Shared by the thread that runs a Job and the task that renews its lease
 #[derive(Debug)]
-pub struct JobProgress {
+pub struct JobActivity {
     start: Instant,
     stage: AtomicU8,
     /// Milliseconds from `start` to the last progress
     last_ms: AtomicU64,
 }
 
-impl Default for JobProgress {
+impl Default for JobActivity {
     fn default() -> Self {
         Self {
             start: Instant::now(),
@@ -58,7 +58,7 @@ impl Default for JobProgress {
     }
 }
 
-impl JobProgress {
+impl JobActivity {
     /// The Job got further in `stage`
     pub fn advance(&self, stage: Stage) {
         self.last_ms
@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn a_job_reports_its_stage_and_the_time_since_its_last_progress() {
-        let mut progress = JobProgress::default();
+        let mut progress = JobActivity::default();
         assert_eq!(progress.report(), (None, None));
 
         progress.advance(Stage::Downloading);
