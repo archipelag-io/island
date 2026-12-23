@@ -10,11 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - WASM Cargos run on wasmtime 48, a long-term support release, instead of wasmtime 27
 
-### Fixed
-- A model larger than `model_cache.max_cache_gb` is refused with a message saying so. Before, making room for it removed every other downloaded model, and it was downloaded anyway. A split model is checked as a whole before its first file
-
 ### Security
 - Libraries with published security advisories are updated to patched versions, among them the TLS, QUIC, HTTP/2, archive and OpenSSL libraries
+
+## [0.15.1] - 2026-12-23
+
+### Fixed
+- A model larger than `model_cache.max_cache_gb` is refused with a message saying so. Before, making room for it removed every other downloaded model, and it was downloaded anyway. A split model is checked as a whole before its first file
 
 ## [0.15.0] - 2026-12-21
 
