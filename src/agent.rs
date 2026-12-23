@@ -1182,7 +1182,7 @@ async fn execute_wasm_job(
 
     // Process WASM output with cancellation support
     let mut cancelled = false;
-    let (exit_code, token_count, timed_out) = loop {
+    let (exit_code, token_count, timed_out, failure) = loop {
         select! {
             result = process_wasm_output(nats, job_id, &mut output_rx) => {
                 break result?;
@@ -1192,15 +1192,16 @@ async fn execute_wasm_job(
                     info!("WASM job {} cancelled", job_id);
                     cancelled = true;
                     wasm_handle.abort();
-                    break (0, 0, false);
+                    break (0, 0, false, None);
                 }
             }
         }
     };
 
-    // Wait for WASM to fully finish (if not aborted)
+    // Wait for WASM to fully finish (if not aborted). A module that could not
+    // be loaded or started ends here with an error, without any output.
     if !cancelled {
-        let _ = wasm_handle.await;
+        wasm_handle.await.context("WASM task failed")??;
     }
 
     // Send final status
@@ -1217,6 +1218,9 @@ async fn execute_wasm_job(
         )
         .await?;
         warn!("WASM job {} failed: timeout", job_id);
+    } else if let Some(reason) = failure {
+        warn!("WASM job {} failed: {}", job_id, reason);
+        nats.publish_status(job_id, "failed", Some(reason)).await?;
     } else if exit_code == 0 {
         nats.publish_status(job_id, "succeeded", None).await?;
         info!(
@@ -1239,7 +1243,8 @@ async fn process_wasm_output(
     nats: &NatsAgent,
     job_id: &str,
     output_rx: &mut mpsc::Receiver<WasmOutput>,
-) -> Result<(i32, u32, bool)> {
+) -> Result<(i32, u32, bool, Option<String>)> {
+    let mut failure = None;
     let mut seq: u64 = 0;
     let mut token_count: u32 = 0;
     let mut exit_code: i32 = 0;
@@ -1306,6 +1311,9 @@ async fn process_wasm_output(
                 exit_code = code;
                 debug!("WASM exited with code: {}", code);
             }
+            WasmOutput::Failed(reason) => {
+                failure = Some(reason);
+            }
             WasmOutput::Timeout => {
                 warn!("WASM timed out after {}s", DEFAULT_WASM_TIMEOUT_SECS);
                 timed_out = true;
@@ -1314,7 +1322,7 @@ async fn process_wasm_output(
         }
     }
 
-    Ok((exit_code, token_count, timed_out))
+    Ok((exit_code, token_count, timed_out, failure))
 }
 
 /// Default timeout for container workloads (5 minutes)
