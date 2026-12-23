@@ -258,6 +258,18 @@ impl ModelCache {
             entries.remove(&cache_key);
         }
 
+        // A split model is checked as a whole up front, so a model that can
+        // never fit fails before its first shard pushes out anything
+        if parts.len() > 1 {
+            let mut size = 0;
+            for part in &parts {
+                size += remote_size(&part.url, self.hf_token.as_deref())
+                    .await
+                    .unwrap_or(0);
+            }
+            self.check_fits(size, display_name)?;
+        }
+
         std::fs::create_dir_all(&model_dir)
             .with_context(|| format!("Failed to create model dir: {}", model_dir.display()))?;
 
@@ -352,6 +364,7 @@ impl ModelCache {
         }
 
         // Ensure we have space for this file and the ones before it
+        self.check_fits(already + total_size.unwrap_or(0), label)?;
         self.evict_if_needed(already + total_size.unwrap_or(0))
             .await?;
 
@@ -425,6 +438,21 @@ impl ModelCache {
             downloaded as f64 / 1_048_576.0
         );
         Ok(downloaded)
+    }
+
+    /// Refuse a model larger than the whole cache: making room for it would
+    /// push out every other model, and it would still not fit.
+    fn check_fits(&self, size_bytes: u64, label: &str) -> Result<()> {
+        if size_bytes > self.max_cache_bytes {
+            anyhow::bail!(
+                "{} needs {:.1} GB, more than the model cache may hold ({} GB). \
+                 Raise model_cache.max_cache_gb to run it",
+                label,
+                size_bytes as f64 / 1_073_741_824.0,
+                self.max_cache_bytes / 1_073_741_824
+            );
+        }
+        Ok(())
     }
 
     /// Evict least-recently-used models until we're under the size limit
@@ -1245,6 +1273,20 @@ mod tests {
             cache.preload_if_room(&small, None).await.unwrap(),
             Preload::Cached
         );
+    }
+
+    #[tokio::test]
+    async fn a_model_bigger_than_the_cache_is_refused_and_evicts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = test_cache(&dir);
+        let (small, _hits) = slow_server(b"tiny model".to_vec()).await;
+        cache.download_model(&small, None).await.unwrap();
+
+        // 2 GB in a 1 GB cache
+        let huge = size_only_server(2 * 1024 * 1024 * 1024).await;
+        let err = cache.download_model(&huge, None).await.unwrap_err();
+        assert!(err.to_string().contains("max_cache_gb"), "{err}");
+        assert_eq!(cache.cached_models().await, vec![small]);
     }
 
     #[tokio::test]
