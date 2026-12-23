@@ -10,9 +10,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
-use wasmtime::*;
-use wasmtime_wasi::pipe::{MemoryInputPipe, MemoryOutputPipe};
-use wasmtime_wasi::preview1::WasiP1Ctx;
+use wasmtime::{Config, Engine, Linker, Module, Store};
+use wasmtime_wasi::p1::WasiP1Ctx;
+use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::WasiCtxBuilder;
 
 /// Output from WASM execution
@@ -111,13 +111,19 @@ impl WasmExecutor {
         // Enable fuel consumption for resource limiting
         config.consume_fuel(true);
 
-        // Async support for non-blocking execution
-        config.async_support(false); // Use sync for simpler implementation
+        // wasmtime turns more WebAssembly proposals on by default with time.
+        // Islands accept the same modules as before; allow a new one on purpose.
+        config.wasm_memory64(false);
+        config.wasm_exceptions(false);
+        config.wasm_gc(false);
+        config.wasm_function_references(false);
 
         // Memory limits
         config.max_wasm_stack(512 * 1024); // 512KB stack
 
-        let engine = Engine::new(&config).context("Failed to create WASM engine")?;
+        let engine = Engine::new(&config)
+            .map_err(anyhow::Error::from)
+            .context("Failed to create WASM engine")?;
 
         info!("WASM executor initialized");
 
@@ -206,7 +212,9 @@ impl WasmExecutor {
         }
 
         // Load the module from bytes
-        let module = Module::new(engine, &module_bytes).context("Failed to load WASM module")?;
+        let module = Module::new(engine, &module_bytes)
+            .map_err(anyhow::Error::from)
+            .context("Failed to load WASM module")?;
 
         // Create pipes for stdin/stdout/stderr
         let stdin = MemoryInputPipe::new(input.as_bytes().to_vec());
@@ -230,22 +238,28 @@ impl WasmExecutor {
 
         // Set fuel limit if configured
         if let Some(fuel) = max_fuel {
-            store.set_fuel(fuel).context("Failed to set fuel")?;
+            store
+                .set_fuel(fuel)
+                .map_err(anyhow::Error::from)
+                .context("Failed to set fuel")?;
         }
 
         // Create a linker and add WASI preview1 functions
         let mut linker = Linker::new(engine);
-        wasmtime_wasi::preview1::add_to_linker_sync(&mut linker, |s: &mut WasiState| &mut s.wasi)
+        wasmtime_wasi::p1::add_to_linker_sync(&mut linker, |s: &mut WasiState| &mut s.wasi)
+            .map_err(anyhow::Error::from)
             .context("Failed to add WASI to linker")?;
 
         // Instantiate the module
         let instance = linker
             .instantiate(&mut store, &module)
+            .map_err(anyhow::Error::from)
             .context("Failed to instantiate WASM module")?;
 
         // Get the _start function (WASI entry point)
         let start = instance
             .get_typed_func::<(), ()>(&mut store, "_start")
+            .map_err(anyhow::Error::from)
             .context("Module missing _start function")?;
 
         // Run the module
@@ -283,7 +297,9 @@ impl WasmExecutor {
 
     /// Load and validate a WASM module without executing it
     pub fn validate_module(&self, path: &Path) -> Result<ModuleInfo> {
-        let module = Module::from_file(&self.engine, path).context("Failed to load WASM module")?;
+        let module = Module::from_file(&self.engine, path)
+            .map_err(anyhow::Error::from)
+            .context("Failed to load WASM module")?;
 
         let exports: Vec<String> = module.exports().map(|e| e.name().to_string()).collect();
 
@@ -414,5 +430,57 @@ mod tests {
         let executor = WasmExecutor::new().unwrap();
         let result = executor.validate_module(Path::new("/nonexistent/module.wasm"));
         assert!(result.is_err());
+    }
+
+    // --- run tests ---
+
+    /// Run a module written in the text format and collect what it sent.
+    async fn run_wat(wat: &str, input: &str, max_fuel: u64) -> (i32, String) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), wat).unwrap();
+        let config = WasmConfig {
+            module_path: file.path().to_string_lossy().into_owned(),
+            input: input.to_string(),
+            max_fuel: Some(max_fuel),
+            ..WasmConfig::default()
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let code = WasmExecutor::new().unwrap().run(config, tx).await.unwrap();
+        let mut stdout = String::new();
+        while let Some(output) = rx.recv().await {
+            if let WasmOutput::Stdout(text) = output {
+                stdout.push_str(&text);
+            }
+        }
+        (code, stdout)
+    }
+
+    #[tokio::test]
+    async fn a_module_reads_stdin_writes_stdout_and_sets_the_exit_code() {
+        let echo = r#"(module
+            (import "wasi_snapshot_preview1" "fd_read"
+                (func $fd_read (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write"
+                (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (i32.store (i32.const 0) (i32.const 16))
+                (i32.store (i32.const 4) (i32.const 1024))
+                (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+                (i32.store (i32.const 4) (i32.load (i32.const 8)))
+                (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                (call $proc_exit (i32.const 3))))"#;
+        let (code, stdout) = run_wat(echo, r#"{"n":1}"#, 1_000_000).await;
+        assert_eq!(code, 3);
+        assert_eq!(stdout, r#"{"n":1}"#);
+    }
+
+    #[tokio::test]
+    async fn an_endless_module_stops_when_its_fuel_is_used_up() {
+        let endless = r#"(module (func (export "_start") (loop (br 0))))"#;
+        let (code, stdout) = run_wat(endless, "", 100_000).await;
+        assert_eq!(code, 1);
+        assert_eq!(stdout, "");
     }
 }

@@ -33,9 +33,9 @@ tokio = { version = "1", features = ["full"] }
 # Docker client
 bollard = "0.18"
 
-# WASM runtime
-wasmtime = "27"
-wasmtime-wasi = "27"
+# WASM runtime (48 is a long-term support release)
+wasmtime = "48.0.12"
+wasmtime-wasi = "48.0.12"
 
 # NATS client
 async-nats = "0.38"
