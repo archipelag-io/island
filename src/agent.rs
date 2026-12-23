@@ -7,8 +7,7 @@ use crate::config::{AgentConfig, CapabilityOverrides};
 use crate::container_output::{ContainerJobOutput, Publish};
 use crate::docker::{self, ContainerConfig, ContainerOutput};
 use crate::messages::{
-    WorkloadOutput, LARGE_INPUT_CONTAINER_RUNTIME, MEMORY_CONTAINER_RUNTIME,
-    RESULT_CONTAINER_RUNTIME,
+    LARGE_INPUT_CONTAINER_RUNTIME, MEMORY_CONTAINER_RUNTIME, RESULT_CONTAINER_RUNTIME,
 };
 use crate::metrics::collect_system_metrics;
 use crate::metrics::gpu::bandwidth_for_gpu;
@@ -1180,150 +1179,122 @@ async fn execute_wasm_job(
     // Spawn WASM runner
     let wasm_handle = tokio::spawn(async move { executor.run(wasm_config, output_tx).await });
 
-    // Process WASM output with cancellation support
+    // The same output handling as for containers: a Cargo's own error fails the
+    // Job, and results are delivered before the Job may succeed.
+    let mut output = ContainerJobOutput::new();
+    let mut results = ResultSender::start(nats.clone(), job_id.clone(), job.result_ack);
+    let mut exit_code: i32 = 0;
+    let mut timed_out = false;
     let mut cancelled = false;
-    let (exit_code, token_count, timed_out, failure) = loop {
+
+    loop {
         select! {
-            result = process_wasm_output(nats, job_id, &mut output_rx) => {
-                break result?;
+            next = output_rx.recv() => {
+                let Some(next) = next else { break };
+                match next {
+                    WasmOutput::Stdout(text) => {
+                        for message in output.stdout(&text) {
+                            publish_container_output(nats, job_id, message, &results).await?;
+                        }
+                    }
+                    WasmOutput::Stderr(text) => output.stderr(&text),
+                    WasmOutput::Failed(reason) => output.fail(reason),
+                    WasmOutput::Exit(code) => {
+                        debug!("WASM exited with code: {}", code);
+                        exit_code = code;
+                    }
+                    WasmOutput::Timeout => {
+                        warn!("WASM timed out after {}s", DEFAULT_WASM_TIMEOUT_SECS);
+                        timed_out = true;
+                    }
+                }
             }
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
                     info!("WASM job {} cancelled", job_id);
                     cancelled = true;
                     wasm_handle.abort();
-                    break (0, 0, false, None);
+                    break;
                 }
             }
         }
-    };
+    }
 
-    // Wait for WASM to fully finish (if not aborted). A module that could not
-    // be loaded or started ends here with an error, without any output.
+    let mut delivery: std::result::Result<usize, String> = Ok(0);
     if !cancelled {
+        // A module that could not be loaded or started ends here with an
+        // error, without any output
         wasm_handle.await.context("WASM task failed")??;
+
+        // A last line without a newline
+        for message in output.finish() {
+            publish_container_output(nats, job_id, message, &results).await?;
+        }
+
+        // Every result delivered before the Job may succeed
+        let finished = results.finish();
+        tokio::pin!(finished);
+        delivery = loop {
+            select! {
+                delivered = &mut finished => break delivered,
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        info!("WASM job {} cancelled while its results were delivered", job_id);
+                        cancelled = true;
+                        break Ok(0);
+                    }
+                }
+            }
+        };
     }
 
     // Send final status
     if cancelled {
         nats.publish_status(job_id, "cancelled", None).await?;
-    } else if timed_out {
-        nats.publish_status(
-            job_id,
-            "failed",
-            Some(format!(
-                "Timeout: job exceeded {}s limit",
-                DEFAULT_WASM_TIMEOUT_SECS
-            )),
-        )
-        .await?;
-        warn!("WASM job {} failed: timeout", job_id);
-    } else if let Some(reason) = failure {
+    } else if let Some(reason) =
+        wasm_failure_reason(&output, timed_out, exit_code).or(delivery.as_ref().err().cloned())
+    {
         warn!("WASM job {} failed: {}", job_id, reason);
         nats.publish_status(job_id, "failed", Some(reason)).await?;
-    } else if exit_code == 0 {
-        nats.publish_status(job_id, "succeeded", None).await?;
-        info!(
-            "WASM job {} succeeded, generated {} tokens",
-            job_id, token_count
-        );
     } else {
-        nats.publish_status(job_id, "failed", Some(format!("Exit code: {}", exit_code)))
+        nats.publish_output(job_id, output.final_seq(), "", true)
             .await?;
+        let delivered = delivery.unwrap_or_default();
+        if job.result_ack {
+            // Tells the Coordinator every result is already stored
+            nats.publish_succeeded_with_results(job_id, delivered)
+                .await?;
+        } else {
+            nats.publish_status(job_id, "succeeded", None).await?;
+        }
+        info!(
+            "WASM job {} succeeded: {} tokens, {} of {} result(s) delivered",
+            job_id,
+            output.token_count(),
+            delivered,
+            output.result_count()
+        );
     }
 
     Ok(())
 }
 
+/// Why a WASM Job failed, if it did. An error the Cargo reported is the
+/// reason whatever its exit code: many modules report one and exit normally.
+fn wasm_failure_reason(
+    output: &ContainerJobOutput,
+    timed_out: bool,
+    exit_code: i32,
+) -> Option<String> {
+    let timeout =
+        timed_out.then(|| format!("Timeout: job exceeded {}s limit", DEFAULT_WASM_TIMEOUT_SECS));
+    output
+        .failure_reason(timeout)
+        .or_else(|| (exit_code != 0).then(|| format!("Exit code: {}", exit_code)))
+}
+
 /// Default timeout for WASM workloads (60 seconds)
 const DEFAULT_WASM_TIMEOUT_SECS: u64 = 60;
-
-/// Process WASM output stream
-async fn process_wasm_output(
-    nats: &NatsAgent,
-    job_id: &str,
-    output_rx: &mut mpsc::Receiver<WasmOutput>,
-) -> Result<(i32, u32, bool, Option<String>)> {
-    let mut failure = None;
-    let mut seq: u64 = 0;
-    let mut token_count: u32 = 0;
-    let mut exit_code: i32 = 0;
-    let mut streaming_started = false;
-    let mut timed_out = false;
-
-    while let Some(output) = output_rx.recv().await {
-        match output {
-            WasmOutput::Stdout(text) => {
-                // Parse JSON lines from stdout
-                for line in text.lines() {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-
-                    if let Ok(workload_output) = WorkloadOutput::parse(line) {
-                        match &workload_output {
-                            WorkloadOutput::Status { message } => {
-                                debug!("WASM status: {}", message);
-                                if !streaming_started {
-                                    nats.publish_status(job_id, "streaming", None).await?;
-                                    streaming_started = true;
-                                }
-                            }
-                            WorkloadOutput::Token { content } => {
-                                token_count += 1;
-                                seq += 1;
-                                nats.publish_output(job_id, seq, content, false).await?;
-                            }
-                            WorkloadOutput::Progress { step, total } => {
-                                debug!("WASM progress: {}/{}", step, total);
-                                nats.publish_progress(job_id, *step, *total).await?;
-                            }
-                            WorkloadOutput::Image {
-                                data,
-                                format,
-                                width,
-                                height,
-                            } => {
-                                info!("WASM image: {}x{} {}", width, height, format);
-                                nats.publish_image(job_id, data, format, *width, *height, None)
-                                    .await?;
-                            }
-                            WorkloadOutput::Done { usage, seed } => {
-                                debug!("WASM done: usage={:?}, seed={:?}", usage, seed);
-                                nats.publish_output(job_id, seq + 1, "", true).await?;
-                            }
-                            WorkloadOutput::Error { message } => {
-                                error!("WASM error: {}", message);
-                            }
-                            WorkloadOutput::Result(object)
-                            | WorkloadOutput::Other { object, .. } => {
-                                seq += 1;
-                                nats.publish_result(job_id, seq, object).await?;
-                            }
-                        }
-                    }
-                }
-            }
-            WasmOutput::Stderr(text) => {
-                debug!("WASM stderr: {}", text);
-            }
-            WasmOutput::Exit(code) => {
-                exit_code = code;
-                debug!("WASM exited with code: {}", code);
-            }
-            WasmOutput::Failed(reason) => {
-                failure = Some(reason);
-            }
-            WasmOutput::Timeout => {
-                warn!("WASM timed out after {}s", DEFAULT_WASM_TIMEOUT_SECS);
-                timed_out = true;
-                exit_code = -1;
-            }
-        }
-    }
-
-    Ok((exit_code, token_count, timed_out, failure))
-}
 
 /// Default timeout for container workloads (5 minutes)
 const DEFAULT_CONTAINER_TIMEOUT_SECS: u64 = 300;
@@ -1861,7 +1832,10 @@ pub(crate) fn compute_performance_estimates_from_capabilities(
 
     // Supported runtimes. WASM is built in; containers only when Docker answered
     // at startup, or the Coordinator sends Jobs this Island can only fail.
-    let mut runtimes = vec!["wasm".to_string()];
+    let mut runtimes = vec![
+        "wasm".to_string(),
+        crate::messages::RESULT_WASM_RUNTIME.to_string(),
+    ];
     if docker_available {
         runtimes.push("container".to_string());
     }
@@ -2072,6 +2046,47 @@ impl Drop for PreloadRound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Job's error for a module that wrote `stdout` and ended this way.
+    fn wasm_reason(stdout: &str, timed_out: bool, exit_code: i32) -> Option<String> {
+        let mut output = ContainerJobOutput::new();
+        output.stdout(stdout);
+        output.finish();
+        wasm_failure_reason(&output, timed_out, exit_code)
+    }
+
+    #[test]
+    fn a_wasm_cargo_that_reports_an_error_fails_its_job() {
+        let error = r#"{"type":"error","error":"Invalid cron expression"}"#;
+        let reason = Some("Cargo error: Invalid cron expression".to_string());
+        // The exit code does not matter, nor does a missing last newline
+        assert_eq!(wasm_reason(&format!("{error}\n"), false, 0), reason);
+        assert_eq!(wasm_reason(error, false, 1), reason);
+        // Also when a result came first
+        let both = format!("{{\"type\":\"result\",\"n\":1}}\n{error}\n");
+        assert_eq!(wasm_reason(&both, false, 0), reason);
+    }
+
+    #[test]
+    fn a_wasm_job_without_a_reported_error_goes_by_exit_code_and_timeout() {
+        let result = "{\"type\":\"result\",\"n\":1}\n{\"type\":\"done\"}\n";
+        assert_eq!(wasm_reason(result, false, 0), None);
+        assert_eq!(wasm_reason("", false, 1).as_deref(), Some("Exit code: 1"));
+        assert_eq!(
+            wasm_reason("", true, 0).as_deref(),
+            Some("Timeout: job exceeded 60s limit")
+        );
+    }
+
+    #[test]
+    fn a_wasm_module_over_a_limit_gives_that_reason() {
+        let mut output = ContainerJobOutput::new();
+        output.fail("Cargo error: Needs more than 256 MB of memory".to_string());
+        assert_eq!(
+            wasm_failure_reason(&output, false, 1).as_deref(),
+            Some("Cargo error: Needs more than 256 MB of memory")
+        );
+    }
 
     /// Renewals made while a Job of `secs` runs, with a 30 s interval
     async fn renewals_during(secs: u64) -> u32 {

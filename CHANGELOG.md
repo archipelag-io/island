@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The Island advertises `wasm-result`, so WASM Cargos can be sent only to Islands that return their whole result
+
+### Fixed
+- A WASM Cargo that reports an error fails its Job with that error, whatever its exit code. Before, the Job was reported as succeeded, without a result, when the module exited normally
+- A WASM Job succeeds only once its results are delivered, like a container Job
+
 ## [0.15.2] - 2026-12-23
 
 ### Changed
