@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - WASM Cargos run on wasmtime 48, a long-term support release, instead of wasmtime 27
 
+### Fixed
+- WASM Cargos can return results up to 32 MB, like container Cargos. Before, everything after the first 4 KB was cut off and the Job failed. A larger result fails with a message saying so
+- A WASM Cargo that needs more than 256 MB of memory is stopped, and the Job says why. The limit was in the settings before but never applied
+- A WASM Cargo that cannot be loaded, for example because its file does not match its hash, fails the Job with the reason. It was not run before either, but the Job was reported as succeeded, without a result
+
 ### Security
 - Libraries with published security advisories are updated to patched versions, among them the TLS, QUIC, HTTP/2, archive and OpenSSL libraries
 

@@ -298,6 +298,9 @@ async fn run_wasm_test(wasm_path: &str, input: &str) -> Result<()> {
             WasmOutput::Exit(code) => {
                 info!("WASM exit code: {}", code);
             }
+            WasmOutput::Failed(reason) => {
+                error!("WASM execution failed: {}", reason);
+            }
             WasmOutput::Timeout => {
                 error!("WASM execution timed out");
             }
