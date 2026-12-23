@@ -49,6 +49,12 @@ pub const MEMORY_CONTAINER_RUNTIME: &str = "container-memory";
 /// Islands with this tag.
 pub const LARGE_INPUT_CONTAINER_RUNTIME: &str = "container-large-input";
 
+/// Runtime tag an Island advertises when a WASM Cargo's result may be as
+/// large as a container Cargo's and its own error fails the Job. Older
+/// Islands cut a module's output off at 4 KB. For the Coordinator to require
+/// on WASM Cargos.
+pub const RESULT_WASM_RUNTIME: &str = "wasm-result";
+
 /// Start of a Job error for a result the Coordinator never acknowledged
 /// (see `result_delivery`).
 pub const RESULT_NOT_ACKNOWLEDGED: &str = "Result not acknowledged by the Coordinator";
