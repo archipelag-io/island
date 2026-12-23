@@ -151,7 +151,10 @@ const DEFAULT_LOG_FILTER: &str = "info,async_nats=warn";
 #[tokio::main]
 async fn main() -> Result<()> {
     // Install rustls crypto provider for TLS connections (NATS, OCI registry)
-    rustls::crypto::ring::default_provider()
+    // rustls deprecates ring because it has no post-quantum key exchange
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    provider
         .install_default()
         .expect("Failed to install rustls crypto provider");
 
