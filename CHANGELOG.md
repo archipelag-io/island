@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.3] - 2026-12-23
+
 ### Added
 - The Island advertises `wasm-result`, so WASM Cargos can be sent only to Islands that return their whole result
 
