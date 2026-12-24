@@ -1,9 +1,23 @@
-# Archipelag.io Island
+<a href="https://archipelag.io/earn/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.png">
+    <img src=".github/assets/banner-light.png" alt="Archipelag.io banner: share your computer, run signed Cargos.">
+  </picture>
+</a>
 
-The Island software runs on contributor machines and executes Cargos dispatched by the coordinator. It supports Docker containers, WASM modules, and reports hardware capabilities and metrics.
+The Island software runs on contributor machines and executes Cargos dispatched by the coordinator. It runs language models with llama.cpp, WASM modules and Docker containers, and reports hardware capabilities and metrics.
+
+## Install
+
+```bash
+curl -fsSL https://archipelag.io/install.sh | sh
+```
+
+The [Island setup guide](https://docs.archipelag.io/getting-started/for-hosts/) covers Linux, macOS and Windows, pairing and running as a service. The sections below are for building from source.
 
 ## Features
 
+- **Model execution** — GGUF models with llama.cpp in the Island itself, no Docker needed (`gguf` feature; other runtimes in [docs/runtimes.md](docs/runtimes.md))
 - **Container execution** — Docker-based Cargos with GPU passthrough (NVIDIA)
 - **WASM execution** — Wasmtime runtime with WASI, fuel metering, and timeout enforcement
 - **NATS with JetStream** — Durable job subscriptions with ack-on-spawn, core NATS fallback
@@ -18,7 +32,7 @@ The Island software runs on contributor machines and executes Cargos dispatched 
 | Tool | Version | Purpose |
 |------|---------|---------|
 | Rust | stable (via mise) | Build from source |
-| Docker | 20.10+ | Container runtime |
+| Docker | 20.10+, optional | Container Cargos |
 | NVIDIA drivers + Container Toolkit | Optional | GPU workloads |
 | NATS | 2.10+ | Coordinator communication (via `infra/`) |
 
@@ -30,6 +44,9 @@ cargo build
 
 # Release build (LTO + stripped)
 cargo build --release
+
+# With llama.cpp for GGUF models
+cargo build --release --features gguf
 # Binary: target/release/island
 ```
 
@@ -92,7 +109,7 @@ allowed = [                              # Allowed registries
 Connect to coordinator and accept jobs:
 
 ```bash
-cargo run -- --config config.toml
+cargo run --features gguf -- --config config.toml --agent
 ```
 
 ### Test Modes
@@ -120,7 +137,7 @@ cargo run -- --test-wasm path/to/module.wasm --wasm-input '{"key":"value"}'
 ```
 src/
 ├── main.rs                  # CLI entry point (clap)
-├── agent.rs                 # Core orchestrator (~850 LOC)
+├── agent.rs                 # Core orchestrator
 │                            #   - Event loop (tokio::select!)
 │                            #   - Job spawning & cancellation
 │                            #   - Heartbeat, cache cleanup, update checks
@@ -157,7 +174,7 @@ src/
     └── restart.rs           # Graceful restart
 ```
 
-**Total:** ~7,700 lines of Rust across 22 source files.
+The tree shows the main modules. `src/` holds about 30,000 lines of Rust in 52 files; the model runtimes (`gguf.rs`, `onnx.rs`, `diffusers.rs`) are described in [docs/runtimes.md](docs/runtimes.md).
 
 ## NATS Communication
 
@@ -223,7 +240,7 @@ A container's input (JSON on stdin; a tool Cargo's files are base64 inside it) i
 ```bash
 mise run dev             # Debug build + run
 mise run dev:release     # Release build + run
-mise run test            # Run all 73 tests
+mise run test            # Run the tests
 mise run test:verbose    # Tests with output
 mise run fmt             # Format code
 mise run fmt:check       # Check formatting
@@ -236,10 +253,10 @@ mise run clean           # Clean build artifacts
 
 ## Testing
 
-73 tests across inline `#[cfg(test)]` modules in source files:
+About 570 tests in inline `#[cfg(test)]` modules, some behind feature flags. Among them:
 
-| Module | Tests | Coverage |
-|--------|-------|----------|
+| Module | Coverage |
+|--------|----------|
 | `messages.rs` | Token parsing, serialization, edge cases |
 | `state.rs` | Persistence, WASM cache |
 | `cache.rs` | LRU eviction, warm tracking |
@@ -289,8 +306,7 @@ Run with `mise run bench` or `cargo bench`.
 
 | Resource | Path |
 |----------|------|
-| [Coordinator](../app/) | Elixir control plane |
-| [Infrastructure](../infra/) | Docker Compose, E2E tests |
+| [Documentation](https://docs.archipelag.io/architecture/node-agent/) | How the Island fits into the network |
 | [Architecture](docs/ARCHITECTURE.md) | Internal Island architecture doc |
 | [Example Config](config.example.toml) | Full configuration reference |
 
