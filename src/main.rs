@@ -72,6 +72,8 @@ mod pipeline;
 mod preload;
 #[cfg_attr(not(any(feature = "gguf", feature = "diffusers")), allow(dead_code))]
 mod progress;
+#[cfg(feature = "gguf")]
+mod prompt_cache;
 mod result_delivery;
 #[allow(dead_code)]
 mod security;

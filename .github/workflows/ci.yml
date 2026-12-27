@@ -130,6 +130,23 @@ jobs:
           echo "5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83  $ISLAND_TEST_GGUF" | sha256sum -c -
           cargo test --features gguf model_continues_a_cut_answer -- --ignored --nocapture
 
+      # Qwen3.5 has a recurrent part, Gemma 3 a sliding window: neither can go
+      # back to an earlier token, so a prompt must be saved at the right place
+      - name: Reuse a prompt with real models
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          ISLAND_TEST_GGUF: ${{ runner.temp }}/model.gguf
+        run: |
+          test_model() {
+            curl -fsSL --retry 3 --max-time 300 -o "$ISLAND_TEST_GGUF" "https://huggingface.co/$1"
+            echo "$2  $ISLAND_TEST_GGUF" | sha256sum -c -
+            cargo test --features gguf model_reuses_a_prompt -- --ignored --nocapture
+          }
+          test_model unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf \
+            bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517
+          test_model ggml-org/gemma-3-270m-it-GGUF/resolve/main/gemma-3-270m-it-Q8_0.gguf \
+            0ef57d2c838458a1952664260dcba38e5bdda37494f3af732f06e4add24068e3
+
   ci-cuda:
     name: CUDA build (linux-x86_64)
     runs-on: ubuntu-latest

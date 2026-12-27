@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- A model no longer reads a whole conversation again for each Job. While it reads a prompt, the Island saves the model's state shortly before the answer starts, and the next Job that begins with the same text reads only what is new. This makes the later steps of a tool loop and longer chats start much sooner, most of all on a CPU
+- States are shared only between Jobs of the same Consumer, for which the Coordinator sends an anonymous `cache_scope`. Without it nothing is saved. At most 4 states are kept, in at most 2 GB and a quarter of the free memory, and they are dropped after 30 minutes without use
+- The result of a chat Job says how much of the prompt was reused (`usage.prompt_tokens_details.cached_tokens`)
+
 ## [0.15.3] - 2026-12-23
 
 ### Added

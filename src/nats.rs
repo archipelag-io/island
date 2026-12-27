@@ -292,6 +292,13 @@ pub struct AssignJob {
     /// never reply, so results are published as before.
     #[serde(default)]
     pub result_ack: bool,
+    /// Jobs with the same value may reuse what the model has already read of
+    /// each other's prompts (see `prompt_cache`). It stands for one Consumer
+    /// without naming them. Older Coordinators do not send it, and nothing is
+    /// reused then.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub cache_scope: Option<String>,
     /// Pipeline configuration (present when this is a pipeline shard job)
     #[serde(default)]
     pub pipeline_config: Option<serde_json::Value>,
