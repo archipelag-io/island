@@ -45,6 +45,8 @@ pub(crate) fn llama_cpp_runtime_tags() -> Vec<String> {
 
 use anyhow::{Context, Result};
 use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::session::{LlamaStateSeqFlags, SeqState};
+use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
@@ -55,7 +57,8 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 use tokio::sync::{watch, RwLock};
 use tracing::{info, warn};
 
@@ -66,6 +69,7 @@ use crate::llama_chat::{
 };
 use crate::nats::{AssignJob, NatsAgent};
 use crate::progress::{JobActivity, Stage};
+use crate::prompt_cache::{self, ModelKey, Plan, PromptCache};
 use crate::state::StateManager;
 
 /// Context size when the Cargo does not set one
@@ -86,6 +90,13 @@ static LOADED_MODEL: Mutex<Option<(PathBuf, Arc<LlamaModel>)>> = Mutex::new(None
 type SpellingCache = (PathBuf, HashMap<String, Option<Vec<LlamaToken>>>);
 static SPELLINGS: Mutex<Option<SpellingCache>> = Mutex::new(None);
 
+/// Prompts the loaded model has already read
+static PROMPTS: Mutex<PromptCache<SeqState>> = Mutex::new(PromptCache::new());
+
+fn prompts() -> MutexGuard<'static, PromptCache<SeqState>> {
+    PROMPTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn backend() -> Result<&'static LlamaBackend> {
     if let Some(backend) = BACKEND.get() {
         return Ok(backend);
@@ -104,6 +115,7 @@ fn load_model(path: &Path, progress: &Arc<JobActivity>) -> Result<Arc<LlamaModel
     }
     // Release the previous model before loading the next one
     *slot = None;
+    prompts().clear();
     let loading = progress.clone();
     let params = LlamaModelParams::default().with_progress_callback(move |_| {
         loading.advance(Stage::Loading);
@@ -122,6 +134,7 @@ pub fn unload_model() {
     let mut slot = LOADED_MODEL.lock().unwrap_or_else(|e| e.into_inner());
     *slot = None;
     *SPELLINGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    prompts().clear();
 }
 
 /// What the generation thread sends back to the async side
@@ -135,6 +148,8 @@ enum Event {
 /// Result of a finished generation
 struct Generation {
     prompt_tokens: usize,
+    /// Prompt tokens that did not have to be read again
+    cached_tokens: usize,
     completion_tokens: u64,
     finish_reason: &'static str,
     /// Parsed final assistant message (chat inputs only)
@@ -159,6 +174,13 @@ struct Usage {
     prompt_tokens: u64,
     completion_tokens: u64,
     total_tokens: u64,
+    prompt_tokens_details: PromptTokensDetails,
+}
+
+/// As in OpenAI's API
+#[derive(serde::Serialize)]
+struct PromptTokensDetails {
+    cached_tokens: u64,
 }
 
 fn done_event(gen: &Generation) -> String {
@@ -170,6 +192,9 @@ fn done_event(gen: &Generation) -> String {
             prompt_tokens,
             completion_tokens: gen.completion_tokens,
             total_tokens: prompt_tokens + gen.completion_tokens,
+            prompt_tokens_details: PromptTokensDetails {
+                cached_tokens: gen.cached_tokens as u64,
+            },
         },
         message: gen.message.as_ref(),
     };
@@ -235,6 +260,9 @@ pub async fn execute_gguf_job(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(256);
     let cancel = cancel_rx.clone();
     let job_progress = progress.clone();
+    // A confidential prompt leaves nothing behind
+    let cache_scope = job.cache_scope.clone().filter(|_| !job.confidential);
+    let remembers = cache_scope.is_some();
     let generate_handle = tokio::task::spawn_blocking(move || {
         generate(
             &model_path,
@@ -242,6 +270,7 @@ pub async fn execute_gguf_job(
             chat_request,
             prompt,
             sampling,
+            cache_scope.as_deref(),
             &tx,
             &cancel,
             &job_progress,
@@ -261,6 +290,13 @@ pub async fn execute_gguf_job(
 
     let generated = generate_handle.await?;
     progress.clear();
+    if remembers {
+        // Drop the prompt even if no other Job comes
+        tokio::spawn(async {
+            tokio::time::sleep(prompt_cache::MAX_IDLE).await;
+            prompts().drop_idle(Instant::now());
+        });
+    }
     match generated {
         Ok(gen) => {
             nats.publish_output(job_id, seq, &done_event(&gen), true)
@@ -271,8 +307,12 @@ pub async fn execute_gguf_job(
                 nats.publish_status(job_id, "succeeded", None).await?;
             }
             info!(
-                "GGUF job {} completed: {} tokens ({})",
-                job_id, gen.completion_tokens, gen.finish_reason
+                "GGUF job {} completed: {} tokens ({}), {} of {} prompt tokens reused",
+                job_id,
+                gen.completion_tokens,
+                gen.finish_reason,
+                gen.cached_tokens,
+                gen.prompt_tokens
             );
         }
         Err(e) => {
@@ -540,6 +580,113 @@ fn usable_cores() -> usize {
     num_cpus::get().min(num_cpus::get_physical())
 }
 
+/// Tokens at the end of a prompt that are never saved: the next prompt may
+/// split the text there into other tokens
+const UNSTABLE_TAIL: usize = 4;
+
+/// Read `range` of the prompt in batches. Only the prompt's last token needs
+/// logits. Returns false when the Job was cancelled.
+fn read_prompt(
+    ctx: &mut LlamaContext,
+    batch: &mut LlamaBatch,
+    tokens: &[LlamaToken],
+    range: std::ops::Range<usize>,
+    cancel: &watch::Receiver<bool>,
+    progress: &Arc<JobActivity>,
+) -> Result<bool> {
+    let mut pos = range.start;
+    while pos < range.end {
+        let end = range.end.min(pos + PROMPT_BATCH);
+        batch.clear();
+        for (i, &token) in tokens[pos..end].iter().enumerate() {
+            let at = pos + i;
+            batch
+                .add(token, at as i32, &[0], at == tokens.len() - 1)
+                .map_err(|e| anyhow::anyhow!("Failed to add token to batch: {:?}", e))?;
+        }
+        ctx.decode(batch)
+            .map_err(|e| anyhow::anyhow!("Failed to decode prompt: {:?}", e))?;
+        progress.advance(Stage::Generating);
+        if *cancel.borrow() {
+            return Ok(false);
+        }
+        pos = end;
+    }
+    Ok(true)
+}
+
+/// Read a prompt from where an earlier Job of the same scope left off, and
+/// save the state for the next one. `head` is the prompt without the opening
+/// of the answer. Returns the number of tokens that were not read again.
+#[allow(clippy::too_many_arguments)]
+fn read_and_remember(
+    ctx: &mut LlamaContext,
+    batch: &mut LlamaBatch,
+    tokens: &[LlamaToken],
+    head: &[LlamaToken],
+    key: &ModelKey,
+    scope: &str,
+    cancel: &watch::Receiver<bool>,
+    progress: &Arc<JobActivity>,
+) -> Result<usize> {
+    let ids: Vec<i32> = tokens.iter().map(|t| t.0).collect();
+    let head: Vec<i32> = head.iter().map(|t| t.0).collect();
+    let stable = prompt_cache::common_prefix(&ids, &head).saturating_sub(UNSTABLE_TAIL);
+
+    let now = Instant::now();
+    let Plan {
+        mut restore,
+        mut save_at,
+    } = prompts().plan(key, scope, &ids, stable, now);
+    let mut done = 0;
+    if let Some((covered, state)) = restore.take() {
+        let last = covered as i32 - 1;
+        let restored = ctx.state_seq_set(&state, 0);
+        if restored.is_ok() && ctx.kv_cache_seq_pos_max(0) == last {
+            done = covered;
+        } else {
+            warn!("Could not restore a prompt, reading it again: {restored:?}");
+            ctx.clear_kv_cache();
+            let mut cache = prompts();
+            cache.remove(&state);
+            save_at = cache.plan(key, scope, &ids, stable, now).save_at;
+        }
+    }
+    let reused = done;
+
+    for point in save_at {
+        if !read_prompt(ctx, batch, tokens, done..point.tokens, cancel, progress)? {
+            return Ok(reused);
+        }
+        done = point.tokens;
+        remember(ctx, &ids[..done], point.shared, key, scope);
+    }
+    read_prompt(ctx, batch, tokens, done..tokens.len(), cancel, progress)?;
+    Ok(reused)
+}
+
+/// Save the state after `tokens`, if there is memory for it
+fn remember(ctx: &LlamaContext, tokens: &[i32], shared: bool, key: &ModelKey, scope: &str) {
+    let bytes = ctx.state_seq_get_size_ext(0, LlamaStateSeqFlags::empty()) as u64;
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    {
+        let mut cache = prompts();
+        let budget = prompt_cache::budget(system.available_memory(), cache.bytes());
+        if !cache.make_room(bytes, budget) {
+            return;
+        }
+    }
+    // Copied without holding the lock
+    match ctx.state_seq_get(0, LlamaStateSeqFlags::empty()) {
+        Ok(state) => {
+            let now = Instant::now();
+            prompts().store(key, scope, tokens, shared, state, bytes, now);
+        }
+        Err(e) => warn!("Could not save a prompt for reuse: {:?}", e),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generate(
     model_path: &Path,
@@ -547,6 +694,7 @@ fn generate(
     chat_request: Option<ChatRequest>,
     prompt: Option<String>,
     sampling: SamplingParams,
+    cache_scope: Option<&str>,
     tx: &tokio::sync::mpsc::Sender<Event>,
     cancel: &watch::Receiver<bool>,
     progress: &Arc<JobActivity>,
@@ -620,23 +768,41 @@ fn generate(
         .new_context(backend()?, ctx_params)
         .map_err(|e| anyhow::anyhow!("Failed to create llama context: {:?}", e))?;
 
-    // Read the prompt in batches; only the last token needs logits
     let mut batch = LlamaBatch::new(PROMPT_BATCH, 1);
-    for (chunk_index, chunk) in tokens.chunks(PROMPT_BATCH).enumerate() {
-        batch.clear();
-        for (i, &token) in chunk.iter().enumerate() {
-            let pos = chunk_index * PROMPT_BATCH + i;
-            batch
-                .add(token, pos as i32, &[0], pos == tokens.len() - 1)
-                .map_err(|e| anyhow::anyhow!("Failed to add token to batch: {:?}", e))?;
+    let cached_tokens = match cache_scope {
+        Some(scope) => {
+            let key = ModelKey {
+                path: model_path.to_path_buf(),
+                context_size,
+            };
+            // The next Job has an answer after this point, which need not
+            // begin the way the template opens it here
+            let opening = rendered.as_ref().map_or("", |r| &r.generation_prompt);
+            let head = prompt_text.strip_suffix(opening).unwrap_or(&prompt_text);
+            let head_tokens = vocab.tokenize(head.as_bytes(), true, true);
+            read_and_remember(
+                &mut ctx,
+                &mut batch,
+                &tokens,
+                &head_tokens,
+                &key,
+                scope,
+                cancel,
+                progress,
+            )?
         }
-        ctx.decode(&mut batch)
-            .map_err(|e| anyhow::anyhow!("Failed to decode prompt: {:?}", e))?;
-        progress.advance(Stage::Generating);
-        if *cancel.borrow() {
-            break;
+        None => {
+            read_prompt(
+                &mut ctx,
+                &mut batch,
+                &tokens,
+                0..tokens.len(),
+                cancel,
+                progress,
+            )?;
+            0
         }
-    }
+    };
 
     // Sampler chain: grammar first so constrained output is always valid
     let mut chain: Vec<LlamaSampler> = grammar.into_iter().collect();
@@ -721,6 +887,7 @@ fn generate(
 
     Ok(Generation {
         prompt_tokens: tokens.len(),
+        cached_tokens,
         completion_tokens,
         finish_reason: chat::finish_reason(has_tool_calls, hit_limit),
         message,
@@ -848,6 +1015,13 @@ mod tests {
     /// tool-capable chat model (e.g. Qwen3-0.6B-Q8_0.gguf) and run with
     /// `cargo test --features gguf -- --ignored`.
     fn run_model(input: Value) -> Option<(Generation, Vec<Event>)> {
+        let result = run_model_in_scope(input, None);
+        unload_model();
+        result
+    }
+
+    /// Like [`run_model`], but the model stays loaded with what it has read
+    fn run_model_in_scope(input: Value, scope: Option<&str>) -> Option<(Generation, Vec<Event>)> {
         let path = PathBuf::from(std::env::var("ISLAND_TEST_GGUF").ok()?);
         let (tx, mut rx) = tokio::sync::mpsc::channel(100_000);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
@@ -864,12 +1038,12 @@ mod tests {
             request,
             prompt,
             sampling,
+            scope,
             &tx,
             &cancel_rx,
             &Arc::default(),
         )
         .unwrap();
-        unload_model();
         drop(tx);
         let mut events = Vec::new();
         while let Ok(e) = rx.try_recv() {
@@ -990,6 +1164,7 @@ mod tests {
                 None,
                 prompt,
                 sampling,
+                None,
                 &tx,
                 &cancel_rx,
                 &Arc::default(),
@@ -1080,6 +1255,129 @@ mod tests {
             );
             assert!(gen.message.is_none());
         }
+    }
+
+    /// The second Job of a conversation starts where the first left off. CI
+    /// runs this with a model that has a recurrent part and one with a sliding
+    /// window.
+    #[test]
+    #[ignore]
+    fn model_reuses_a_prompt_it_has_read() {
+        let notes: String = (1..=60)
+            .map(|day| format!("Day {day}: the ferry carried {} people. ", day * 7 % 50))
+            .collect();
+        let first = json!({"role": "user", "content": format!("{notes}Say OK.")});
+        let ask = |answer: &str| {
+            json!({
+                "messages": [
+                    first,
+                    {"role": "assistant", "content": answer},
+                    {"role": "user", "content": "Explain in one paragraph why the sea has tides."}
+                ],
+                "enable_thinking": false,
+                "temperature": 0,
+                "max_tokens": 24
+            })
+        };
+        let start = json!({
+            "messages": [first], "enable_thinking": false, "temperature": 0, "max_tokens": 8
+        });
+        if std::env::var("ISLAND_TEST_GGUF").is_err() {
+            return;
+        }
+        unload_model();
+        let (gen, _) = run_model_in_scope(start, Some("a")).unwrap();
+        assert_eq!(gen.cached_tokens, 0);
+
+        let began = Instant::now();
+        let (fresh, events) = run_model_in_scope(ask("OK."), None).unwrap();
+        let expected = text_of(&events);
+        println!("fresh in {:?}: {expected:?}", began.elapsed());
+        assert_eq!(fresh.cached_tokens, 0);
+
+        let (other, _) = run_model_in_scope(ask("OK."), Some("b")).unwrap();
+        assert_eq!(other.cached_tokens, 0, "another scope's prompt was used");
+
+        let began = Instant::now();
+        let (gen, events) = run_model_in_scope(ask("OK."), Some("a")).unwrap();
+        let text = text_of(&events);
+        println!(
+            "{} of {} prompt tokens reused, {} bytes kept, in {:?}: {text:?}",
+            gen.cached_tokens,
+            gen.prompt_tokens,
+            prompts().bytes(),
+            began.elapsed()
+        );
+        assert_eq!(gen.prompt_tokens, fresh.prompt_tokens);
+        assert!(gen.cached_tokens * 10 > gen.prompt_tokens * 8);
+        // Not compared with `expected`: the two prompts are read in batches of
+        // other sizes, which rounds differently, and a small model may then
+        // pick another first word. The next test checks the restored state.
+        assert!(!text.trim().is_empty());
+        unload_model();
+    }
+
+    /// Reading on from a restored state gives the numbers that reading on
+    /// without a break gives, when the batches are the same.
+    #[test]
+    #[ignore]
+    fn model_reuses_a_prompt_without_changing_the_result() {
+        let Ok(path) = std::env::var("ISLAND_TEST_GGUF") else {
+            return;
+        };
+        let progress = Arc::default();
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let model = load_model(Path::new(&path), &progress).unwrap();
+        let text: String = (1..=80)
+            .map(|day| format!("Day {day}: the ferry carried {} people. ", day * 7 % 50))
+            .collect();
+        let tokens = model.vocab().tokenize(text.as_bytes(), true, true);
+        let (cut, end) = (tokens.len() - 40, tokens.len());
+        let new_context = || {
+            let params = LlamaContextParams::default()
+                .with_n_ctx(std::num::NonZeroU32::new(4096))
+                .with_n_batch(PROMPT_BATCH as u32);
+            model.new_context(backend().unwrap(), params).unwrap()
+        };
+        let mut batch = LlamaBatch::new(PROMPT_BATCH, 1);
+        let mut read = |ctx: &mut LlamaContext, range| {
+            assert!(read_prompt(ctx, &mut batch, &tokens, range, &cancel, &progress).unwrap());
+        };
+        let largest_difference = |a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f32::max)
+        };
+
+        let mut whole = new_context();
+        read(&mut whole, 0..cut);
+        let state = whole.state_seq_get(0, LlamaStateSeqFlags::empty()).unwrap();
+        read(&mut whole, cut..end);
+        let expected = whole.get_logits_ith((end - cut) as i32 - 1).to_vec();
+        drop(whole);
+
+        let mut restored = new_context();
+        restored.state_seq_set(&state, 0).unwrap();
+        assert_eq!(restored.kv_cache_seq_pos_max(0), cut as i32 - 1);
+        read(&mut restored, cut..end);
+        let logits = restored.get_logits_ith((end - cut) as i32 - 1).to_vec();
+        drop(restored);
+
+        // For comparison: the same text without a break at `cut`
+        let mut other_batches = new_context();
+        read(&mut other_batches, 0..end);
+        let last = (end - 1) % PROMPT_BATCH;
+        let rounded = other_batches.get_logits_ith(last as i32).to_vec();
+        drop(other_batches);
+
+        let restoring = largest_difference(&expected, &logits);
+        let batches = largest_difference(&expected, &rounded);
+        println!("largest difference: {restoring} by restoring, {batches} by other batches");
+        drop(model);
+        unload_model();
+        assert!(restoring < 0.001, "the restored state differs");
     }
 
     #[test]
@@ -1209,6 +1507,7 @@ mod tests {
     fn done_event_keeps_the_type_marker_first() {
         let gen = Generation {
             prompt_tokens: 10,
+            cached_tokens: 8,
             completion_tokens: 5,
             finish_reason: "tool_calls",
             message: Some(json!({"role": "assistant", "content": "a\nb", "tool_calls": []})),
@@ -1219,6 +1518,7 @@ mod tests {
         let v: Value = serde_json::from_str(&chunk).unwrap();
         assert_eq!(v["finish_reason"], "tool_calls");
         assert_eq!(v["usage"]["total_tokens"], 15);
+        assert_eq!(v["usage"]["prompt_tokens_details"]["cached_tokens"], 8);
         assert_eq!(v["message"]["content"], "a\nb");
     }
 
