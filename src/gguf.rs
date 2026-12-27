@@ -1257,11 +1257,9 @@ mod tests {
         }
     }
 
-    /// The second Job of a conversation starts where the first left off, and
-    /// answers as if it had read everything. CI runs this with a model that
-    /// has a recurrent part and one with a sliding window.
-    ///
-    /// As above, only the start of the answers is compared.
+    /// The second Job of a conversation starts where the first left off. CI
+    /// runs this with a model that has a recurrent part and one with a sliding
+    /// window.
     #[test]
     #[ignore]
     fn model_reuses_a_prompt_it_has_read() {
@@ -1312,13 +1310,74 @@ mod tests {
         );
         assert_eq!(gen.prompt_tokens, fresh.prompt_tokens);
         assert!(gen.cached_tokens * 10 > gen.prompt_tokens * 8);
-        let same = text
-            .chars()
-            .zip(expected.chars())
-            .take_while(|(a, b)| a == b)
-            .count();
-        assert!(same >= 12, "{text:?}, not {expected:?}");
+        // Not compared with `expected`: the two prompts are read in batches of
+        // other sizes, which rounds differently, and a small model may then
+        // pick another first word. The next test checks the restored state.
+        assert!(!text.trim().is_empty());
         unload_model();
+    }
+
+    /// Reading on from a restored state gives the numbers that reading on
+    /// without a break gives, when the batches are the same.
+    #[test]
+    #[ignore]
+    fn model_reuses_a_prompt_without_changing_the_result() {
+        let Ok(path) = std::env::var("ISLAND_TEST_GGUF") else {
+            return;
+        };
+        let progress = Arc::default();
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let model = load_model(Path::new(&path), &progress).unwrap();
+        let text: String = (1..=80)
+            .map(|day| format!("Day {day}: the ferry carried {} people. ", day * 7 % 50))
+            .collect();
+        let tokens = model.vocab().tokenize(text.as_bytes(), true, true);
+        let (cut, end) = (tokens.len() - 40, tokens.len());
+        let new_context = || {
+            let params = LlamaContextParams::default()
+                .with_n_ctx(std::num::NonZeroU32::new(4096))
+                .with_n_batch(PROMPT_BATCH as u32);
+            model.new_context(backend().unwrap(), params).unwrap()
+        };
+        let mut batch = LlamaBatch::new(PROMPT_BATCH, 1);
+        let mut read = |ctx: &mut LlamaContext, range| {
+            assert!(read_prompt(ctx, &mut batch, &tokens, range, &cancel, &progress).unwrap());
+        };
+        let largest_difference = |a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f32::max)
+        };
+
+        let mut whole = new_context();
+        read(&mut whole, 0..cut);
+        let state = whole.state_seq_get(0, LlamaStateSeqFlags::empty()).unwrap();
+        read(&mut whole, cut..end);
+        let expected = whole.get_logits_ith((end - cut) as i32 - 1).to_vec();
+        drop(whole);
+
+        let mut restored = new_context();
+        restored.state_seq_set(&state, 0).unwrap();
+        assert_eq!(restored.kv_cache_seq_pos_max(0), cut as i32 - 1);
+        read(&mut restored, cut..end);
+        let logits = restored.get_logits_ith((end - cut) as i32 - 1).to_vec();
+        drop(restored);
+
+        // For comparison: the same text without a break at `cut`
+        let mut other_batches = new_context();
+        read(&mut other_batches, 0..end);
+        let last = (end - 1) % PROMPT_BATCH;
+        let rounded = other_batches.get_logits_ith(last as i32).to_vec();
+        drop(other_batches);
+
+        let restoring = largest_difference(&expected, &logits);
+        let batches = largest_difference(&expected, &rounded);
+        println!("largest difference: {restoring} by restoring, {batches} by other batches");
+        drop(model);
+        unload_model();
+        assert!(restoring < 0.001, "the restored state differs");
     }
 
     #[test]

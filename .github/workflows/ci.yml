@@ -140,7 +140,7 @@ jobs:
           test_model() {
             curl -fsSL --retry 3 --max-time 300 -o "$ISLAND_TEST_GGUF" "https://huggingface.co/$1"
             echo "$2  $ISLAND_TEST_GGUF" | sha256sum -c -
-            cargo test --features gguf model_reuses_a_prompt -- --ignored --nocapture
+            cargo test --features gguf model_reuses_a_prompt -- --ignored --nocapture --test-threads 1
           }
           test_model unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf \
             bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517
