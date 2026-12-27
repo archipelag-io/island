@@ -1164,6 +1164,7 @@ mod tests {
                 None,
                 prompt,
                 sampling,
+                None,
                 &tx,
                 &cancel_rx,
                 &Arc::default(),
